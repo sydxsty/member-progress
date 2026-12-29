@@ -3,7 +3,7 @@
   'use strict';
   if (window.chrome?.webview) return;
   let state = {
-    students: [], archivedStudents: [], projects: [], tasks: [], messages: [], alarms: [],
+    students: [], archivedStudents: [], projects: [], archivedProjects: [], tasks: [], messages: [], alarms: [],
     preferences: {recentStudentLabels: [], recentGlobalAlarmLabels: []},
     settings: {baseUrl:'', model:'', apiMode:'responses', aiConfigured:false, dataRoot:'浏览器预览：仅保存在本页内存中，刷新后清空'},
     status: {notificationStatus:'浏览器预览不发送 Windows 通知；请在桌面应用中使用提醒。'}
@@ -19,7 +19,33 @@
   };
   const find = (array,key,label) => {const item=array.find(x=>x.id===key);if(!item)throw new Error(`找不到${label}。`);return item;};
   const validateDates = p => {if(p.start&&p.due&&p.start>p.due)throw new Error('截止日期不能早于开始日期。');};
-  const dataSnapshot = () => clone(state);
+  function dataSnapshot(){
+    const view=clone(state);
+    const students=new Set(view.students.map(s=>s.id)),projects=new Set(view.projects.map(p=>p.id));
+    for(const row of [...view.projects,...view.tasks])row.studentIds=row.studentIds.filter(id=>students.has(id));
+    view.tasks=view.tasks.filter(t=>t.projectId?projects.has(t.projectId):t.studentIds.length);
+    view.alarms=view.alarms.filter(a=>a.scopeType==='project'?projects.has(a.projectId):a.scopeType!=='student'||students.has(a.studentId));
+    return view;
+  }
+  function changeRecord(action,key){
+    const student=action.startsWith('student.'),restore=action.endsWith('.restore');
+    const active=student?state.students:state.projects,archived=student?state.archivedStudents:state.archivedProjects;
+    const source=restore?archived:active,record=find(source,key,student?'成员':'项目');
+    const index=source.indexOf(record);
+    source.splice(index,1);
+    if(restore){
+      const offset=archived.filter(o=>o.archiveIndex<record.archiveIndex).length;
+      active.splice(Math.max(0,record.archiveIndex-offset),0,record);
+      if(record.wasCurrentUser&&!state.settings.currentStudentId)state.settings.currentStudentId=key;
+      delete record.archiveIndex;delete record.archivedAt;delete record.wasCurrentUser;
+    }else{
+      record.archiveIndex=index;
+      for(const row of [...archived].sort((a,b)=>a.archiveIndex-b.archiveIndex))
+        if(row.archiveIndex<=record.archiveIndex)record.archiveIndex++;
+      if(student&&key===state.settings.currentStudentId){record.wasCurrentUser=true;delete state.settings.currentStudentId;}
+      record.archivedAt=new Date().toISOString();archived.push(record);
+    }
+  }
   window.PreviewAdapter = {
     async handle(action,p={}) {
       switch(action) {
@@ -42,22 +68,22 @@
           if(!Array.isArray(p.ids)||p.ids.length!==state.students.length||new Set(p.ids).size!==p.ids.length||p.ids.some(i=>!state.students.some(s=>s.id===i)))throw new Error('成员列表已变化，请重试。');
           state.students=p.ids.map(i=>state.students.find(s=>s.id===i));break;
         }
-        case 'student.delete': {
-          const student=find(state.students,p.id,'成员');state.students=state.students.filter(s=>s.id!==p.id);state.archivedStudents.push({...student,deletedAt:new Date().toISOString(),summaryStatus:'idle'});
-          state.projects.forEach(project=>project.studentIds=project.studentIds.filter(i=>i!==p.id));
-          state.tasks=state.tasks.filter(t=>{const belonged=t.studentIds.includes(p.id);t.studentIds=t.studentIds.filter(i=>i!==p.id);return !belonged||t.studentIds.length||t.projectId;});
-          state.alarms=state.alarms.filter(a=>a.studentId!==p.id);break;
-        }
+        case 'student.archive': case 'student.delete': case 'project.archive': case 'project.delete':
+        case 'student.restore': case 'project.restore': changeRecord(action,p.id);break;
         case 'project.save': {
           const name=required(p.name,'项目名称');
           if((p.studentIds||[]).some(i=>!state.students.some(s=>s.id===i)))throw new Error('有成员不存在。');
-          if(p.id)Object.assign(find(state.projects,p.id,'项目'),{name,studentIds:p.studentIds||[]});
+          if(p.id){
+            const project=find(state.projects,p.id,'项目'),members=[...p.studentIds||[]];
+            project.studentIds.forEach((key,i)=>{if(state.archivedStudents.some(s=>s.id===key))members.splice(i,0,key);});
+            Object.assign(project,{name,studentIds:members});
+          }
           else state.projects.push({id:id(),name,studentIds:p.studentIds||[],currentSummary:'',summaryStatus:'idle',summaryError:''});
           break;
         }
         case 'task.add': {
           const title=required(p.title,'任务名称'),s=scope(p);validateDates(p);
-          state.tasks.push({id:id(),title,studentIds:p.scopeType==='student'?[p.scopeId]:(p.studentIds||[...s.studentIds]),projectId:p.scopeType==='project'?p.scopeId:null,start:p.start||null,due:p.due||null,done:false,tags:p.tags||[],createdAt:new Date().toISOString()});break;
+          state.tasks.push({id:id(),title,studentIds:p.scopeType==='student'?[p.scopeId]:(p.studentIds||s.studentIds.filter(i=>state.students.some(s=>s.id===i))),projectId:p.scopeType==='project'?p.scopeId:null,start:p.start||null,due:p.due||null,done:false,tags:p.tags||[],createdAt:new Date().toISOString()});break;
         }
         case 'task.update': {
           const t=find(state.tasks,p.id,'任务'),next={...t,...p};required(next.title,'任务名称');validateDates(next);Object.assign(t,next);break;
@@ -67,8 +93,8 @@
         case 'task.restore': {
           const t=deletedTasks.get(p.id);if(!t)throw new Error('找不到已删除的任务。');
           const studentIds=(t.studentIds||[]).filter(i=>state.students.some(s=>s.id===i)),projectId=state.projects.some(x=>x.id===t.projectId)?t.projectId:null;
-          if(!studentIds.length&&!projectId)throw new Error('成员已删除，无法恢复该任务。');
-          state.tasks.push({...t,studentIds,projectId});deletedTasks.delete(p.id);break;
+          if(t.projectId?!projectId:!studentIds.length)throw new Error('请先恢复任务所属的成员或项目。');
+          state.tasks.push(t);deletedTasks.delete(p.id);break;
         }
         case 'chat.send': {
           scope(p);if(!p.text?.trim()&&!p.files?.length)throw new Error('请输入文字或添加文件。');

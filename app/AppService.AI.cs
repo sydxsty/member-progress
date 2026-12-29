@@ -38,7 +38,11 @@ public sealed partial class AppService
         if(p.ContainsKey("currentStudentId"))
         {
             var member=S(p,"currentStudentId");
-            if(member.Length>0)Find("students",member);
+            if(member.Length>0)
+            {
+                Find("students",member);
+                foreach(var prior in Rows("archivedStudents"))prior.Remove("wasCurrentUser");
+            }
             settings["currentStudentId"]=member;
         }
         settings["baseUrl"]=url;settings["model"]=S(p,"model",S(settings,"model")).Trim();settings["apiMode"]="responses";

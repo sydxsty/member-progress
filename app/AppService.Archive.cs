@@ -15,7 +15,8 @@ public sealed partial class AppService
     {
         "student" => Rows("students").Concat(Rows("archivedStudents")).FirstOrDefault(x => S(x, "id") == id)
             ?? throw new InvalidOperationException("归档成员已不存在。"),
-        "project" => Find("projects", id),
+        "project" => Rows("projects").Concat(Rows("archivedProjects")).FirstOrDefault(x => S(x, "id") == id)
+            ?? throw new InvalidOperationException("项目已不存在。"),
         _ => throw new InvalidOperationException("归档对象无效。")
     };
 

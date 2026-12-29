@@ -13,3 +13,14 @@
 .archive-message .message-meta .archive-delete{margin-left:auto;min-height:28px;min-width:40px;padding:4px 5px;border:0;background:transparent;color:#8c98aa;font-size:11px}.archive-message .message-meta .archive-delete:active{color:#b54848;background:#fff1ef}.archive-message .message-meta .archive-delete:focus-visible{outline:2px solid #a9c1ef;outline-offset:1px}
 
 .member-reminder.reminder-today{color:#a66420;background:#fff0d5;border-radius:4px;padding-right:5px;font-weight:600}.member-reminder.reminder-today:active{background:#ffe7be}.gantt-marker.reminder-today{color:#9a570f;background:#ffe7b3;font-weight:600}.gantt-marker.reminder-today.fired{opacity:.85}.gantt-marker.global.reminder-today{color:#9a7844;background:transparent;border-color:#c6a36b80}.alarm-row.reminder-today{box-shadow:inset 3px 0 #e5b45f;background:linear-gradient(90deg,#fff8ea,transparent 85%)}.alarm-row.reminder-today .alarm-clock,.alarm-row.reminder-today .alarm-body strong{color:#9a5c20}.alarm-row.reminder-today .alarm-meta{color:#a07842}
+
+.gantt-dates{overflow-anchor:none}
+.gantt-date-header,.gantt-name-header{background:#f7f9fc}
+.gantt-date.weekend:not(.today),.gantt-cell.weekend:not(.has-reminder):not(.today){background:#f4f6fa}
+.gantt-cell.week-start,.gantt-date.week-start{border-left:1px solid #d5dfeb}
+.gantt-cell.month-start,.gantt-date.month-start{border-left:1px solid #afc2da}
+.gantt-cell.today:not(.has-reminder){background:#eef4ff}
+.gantt-cell,.gantt-date{border-right-color:#e7ecf3}
+.gantt-track,.gantt-name{border-bottom-color:#dfe6ef}
+.gantt-bar{overflow:clip}
+.gantt-bar>span{display:inline-block;position:sticky;left:5px;width:max-content;max-width:100%;overflow:hidden;text-overflow:ellipsis;vertical-align:top}

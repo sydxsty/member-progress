@@ -31,6 +31,7 @@ public sealed partial class AppService
             var messages = new JsonArray();
             foreach (var message in Rows("messages"))
             {
+                if (!ScopeExists(S(message, "scopeType"), S(message, "scopeId"))) continue;
                 var row = AssistantFields(message, "id", "scopeType", "scopeId", "role", "text", "createdAt", "suggestions");
                 if (message["sourceReferences"] is JsonArray sources)
                     row["sourceReferences"] = new JsonArray(sources.OfType<JsonObject>().Select(r => (JsonNode)AssistantFields(r, "scopeType", "scopeId", "title")).ToArray());

@@ -25,16 +25,18 @@
   const esc = (x) => String(x ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const attr = esc;
   const native = !!window.chrome?.webview;
-  let db = {students:[], archivedStudents:[], projects:[], tasks:[], messages:[], alarms:[], preferences:{recentStudentLabels:[],recentGlobalAlarmLabels:[]}, settings:{}, status:{}};
+  let db = {students:[], archivedStudents:[], projects:[], archivedProjects:[], tasks:[], messages:[], alarms:[], preferences:{recentStudentLabels:[],recentGlobalAlarmLabels:[]}, settings:{}, status:{}};
   let view = 'students', search = '', archiveFilter = 'all', selectedProject = null;
-  let drawer = null, modal = null, inlineAdd = null, inlineEdit = null, uploading = false, dragDepth = 0, repainting = false;
-  const drafts = new Map(), taskDrafts = new Map(), pending = new Map(), busy = new Set();
+  let drawer = null, modal = null, inlineAdd = null, inlineEdit = null, repainting = false;
+  const taskDrafts = new Map(), pending = new Map(), busy = new Set();
   let rpcId = 0, timelineGesture = null, studentGesture = null, suppressTimelineClickUntil = 0, suppressStudentClickUntil = 0, composing = false;
   let boardRefreshPending=false,compositionRenderPending=false,compositionMainPending=false,compositionModalPending=false,compositionFrame=0;
   const MIN_DAY_WIDTH = 24, MAX_DAY_WIDTH = 160;
   let dayWidth = 34;
   try {const saved=Number(localStorage.getItem('member-progress:gantt-day-width'));if(Number.isFinite(saved)&&saved>=MIN_DAY_WIDTH&&saved<=MAX_DAY_WIDTH)dayWidth=saved;} catch {}
   const todayKey = () => dateKey(new Date());
+  const calendar=window.GanttLayout;
+  let boardRange=calendar.initialRange(todayKey());
   function dateKey(d) { const a = new Date(d); return `${a.getFullYear()}-${String(a.getMonth()+1).padStart(2,'0')}-${String(a.getDate()).padStart(2,'0')}`; }
   function fromDate(s) { return new Date(`${s}T12:00:00`); }
   function addDays(s, n) { const d=fromDate(s); d.setDate(d.getDate()+n); return dateKey(d); }
@@ -45,8 +47,12 @@
   const listTags = s => String(s||'').split(/[;；,，、\n]/).map(s=>s.trim()).filter(Boolean);
   const unique = a => [...new Set(a)];
   const scopeKey = (t,id) => `${t}:${id}`;
-  function context(t,id) { return (t==='project'?db.projects:[...db.students,...db.archivedStudents||[]]).find(x=>x.id===id); }
-  function isArchived(type,id) {return type==='student'&&(db.archivedStudents||[]).some(s=>s.id===id);}
+  const archivedRecords = type => (type==='project' ? db.archivedProjects : db.archivedStudents) || [];
+  const recordLabel = type => type==='project' ? '项目' : '成员';
+  function context(type,id) {
+    return (type==='project'?db.projects:db.students).find(x=>x.id===id) || archivedRecords(type).find(x=>x.id===id);
+  }
+  function isArchived(type,id) {return archivedRecords(type).some(x=>x.id===id);}
   function taskInScope(t,st,id) { return st==='project'?t.projectId===id:(t.studentIds||[]).includes(id); }
   function scopeTasks(st,id) { return db.tasks.filter(t=>taskInScope(t,st,id)); }
   function scopeMessages(st,id) { return db.messages.filter(m=>m.scopeType===st&&m.scopeId===id).sort((a,b)=>new Date(a.createdAt)-new Date(b.createdAt)); }
@@ -71,7 +77,7 @@
     else if(r?.type==='wechat.analysis.progress') window.WeChatModule?.onAnalysisProgress(r.progress);
     else if(r?.type==='wechat.progress') window.WeChatModule?.onProgress(r.progress);
     else if(r?.type==='wechat') window.WeChatModule?.onState(r.state);
-    else if(r?.type==='navigate') { if(r.scopeType==='student'||r.scopeType==='project') openArchive(r.scopeType,r.scopeId); else openAlarms(); }
+    else if(r?.type==='navigate') { if(r.scopeType==='student'||r.scopeType==='project') openDetail(r.scopeType,r.scopeId); else openAlarms(); }
     else if(r && r.id!=null) {const p=pending.get(String(r.id));if(!p)return;pending.delete(String(r.id));r.error?p.reject(new Error(r.error)):p.resolve(r.result);}
   });
   async function perform(key,fn) {
@@ -83,10 +89,13 @@
     document.querySelectorAll('#toast-root .toast:not(.undo-toast)').forEach(node=>node.remove());
     const node=document.createElement('div');node.className=`toast${error?' error':''}`;node.textContent=message;$('#toast-root').append(node);setTimeout(()=>node.remove(),error?7000:3500);
   }
-  function undoToast(id,kind='task') {
+  function undoToast(id,type='task') {
     document.querySelectorAll('#toast-root .toast').forEach(node=>node.remove());
-    const node=document.createElement('div');node.className='toast undo-toast';node.append(document.createTextNode(kind==='message'?'对话已删除':'任务已删除'));
-    const button=document.createElement('button');button.textContent='撤销';button.dataset.action=kind==='message'?'restore-message':'restore-task';button.dataset.id=id;node.append(button);$('#toast-root').append(node);setTimeout(()=>node.remove(),9000);
+    const node=document.createElement('div');node.className='toast undo-toast';
+    node.append(document.createTextNode(type==='task'?'任务已删除':recordLabel(type)+'已归档'));
+    const button=document.createElement('button');button.textContent='撤销';
+    button.dataset.action=type==='task'?'restore-task':'restore-record';button.dataset.id=id;button.dataset.scopeType=type;
+    node.append(button);$('#toast-root').append(node);setTimeout(()=>node.remove(),9000);
   }
   function empty(iconName,title,body,action,label,compact=false) {return `<div class="empty-state${compact?' compact':''}"><div class="empty-icon">${icon(iconName)}</div><h2>${esc(title)}</h2><p>${esc(body)}</p>${action?`<button class="primary" data-action="${action}">${icon('plus')}${esc(label)}</button>`:''}</div>`;}
   function preserveUI(fn) {
@@ -96,7 +105,12 @@
     const modalTop=$('.modal-body')?.scrollTop,profileTop=$('.drawer-profile')?.scrollTop;
     repainting=true;try{fn();}finally{repainting=false;}
     fitBoard();
-    const b=$('.gantt-scroll');if(b&&scrollLeft!=null){b.scrollLeft=scrollLeft;b.scrollTop=scrollTop;}else if(b){b.scrollLeft=Math.max(0,(timelineRange().today-2)*dayWidth);}syncBoardRows();
+    const b=$('.gantt-scroll');
+    if(b){
+      const sameDay=board?.dataset.anchor===boardRange.anchor;
+      calendar.position(b,sameDay&&scrollLeft!=null?scrollLeft:calendar.todayPosition(b,boardRange,dayWidth));
+      b.scrollTop=scrollTop||0;syncBoardRows();
+    }
     if($('.page-content')&&pageTop!=null) $('.page-content').scrollTop=pageTop;
     if($('.modal-body')&&modalTop!=null)$('.modal-body').scrollTop=modalTop;
     if($('.drawer-profile')&&profileTop!=null)$('.drawer-profile').scrollTop=profileTop;
@@ -143,12 +157,42 @@
     if(next===dayWidth)return;
     const x=Math.max(0,Math.min(gantt.clientWidth,e.clientX-gantt.getBoundingClientRect().left)),anchor=(gantt.scrollLeft+x)/dayWidth;
     dayWidth=next;const board=gantt.closest('.board');board.style.setProperty('--day',`${dayWidth}px`);board.classList.toggle('wide-days',dayWidth>=80);
-    gantt.scrollLeft=anchor*dayWidth-x;
+    calendar.position(gantt,anchor*dayWidth-x);
+    syncBoardRows();
     try {localStorage.setItem('member-progress:gantt-day-width',String(dayWidth));} catch {}
   }
   function syncBoardRows() {const list=$('.student-list'),gantt=$('.gantt-scroll');if(list&&gantt)list.scrollTop=gantt.scrollTop;}
-  document.addEventListener('scroll',e=>{if(e.target.matches?.('.gantt-scroll'))syncBoardRows();},true);
-  document.addEventListener('wheel',e=>{if(e.ctrlKey){const gantt=e.target.closest('.gantt-scroll');if(gantt)zoomTimeline(e,gantt);return;}const strip=e.target.closest('.student-project-strip');if(strip&&strip.scrollWidth>strip.clientWidth){e.preventDefault();strip.scrollLeft+=(Math.abs(e.deltaX)>Math.abs(e.deltaY)?e.deltaX:e.deltaY)*(e.deltaMode===1?20:e.deltaMode===2?strip.clientWidth:1);return;}if(!e.target.closest('.student-fixed'))return;const gantt=$('.gantt-scroll');if(gantt&&gantt.scrollHeight>gantt.clientHeight){e.preventDefault();gantt.scrollTop+=e.deltaY*(e.deltaMode===1?20:e.deltaMode===2?gantt.clientHeight:1);syncBoardRows();}},{passive:false});
+  document.addEventListener('scroll',e=>{
+    const scroller=e.target;
+    if(!scroller.matches?.('.gantt-scroll')||!scroller.isConnected)return;
+    const edge=calendar.edgeReached(scroller);
+    if(edge&&!window.BoardSplit.dragging&&!studentGesture)extendBoard(scroller,edge);
+    syncBoardRows();
+  },true);
+  document.addEventListener('wheel',e=>{
+    const scroller=e.target.closest('.gantt-scroll');
+    if(e.ctrlKey){if(scroller)zoomTimeline(e,scroller);return;}
+    const strip=e.target.closest('.student-project-strip');
+    if(strip&&strip.scrollWidth>strip.clientWidth){
+      e.preventDefault();strip.scrollLeft+=(Math.abs(e.deltaX)>Math.abs(e.deltaY)?e.deltaX:e.deltaY)*(e.deltaMode===1?20:e.deltaMode===2?strip.clientWidth:1);return;
+    }
+    const gantt=scroller||$('.gantt-scroll');
+    if(!gantt||!scroller&&!e.target.closest('.student-fixed'))return;
+    if(scroller&&(e.shiftKey||Math.abs(e.deltaX)>Math.abs(e.deltaY))){
+      const delta=e.deltaX||e.deltaY;
+      if(!delta)return;
+      e.preventDefault();
+      if(delta<0&&gantt.scrollLeft<=1||delta>0&&gantt.scrollLeft+gantt.clientWidth>=gantt.scrollWidth-1)
+        extendBoard(gantt,Math.sign(delta));
+      gantt.scrollLeft+=delta*(e.deltaMode===1?dayWidth:e.deltaMode===2?gantt.clientWidth:1);
+    }else if(!scroller&&gantt.scrollHeight>gantt.clientHeight){
+      e.preventDefault();gantt.scrollTop+=e.deltaY*(e.deltaMode===1?20:e.deltaMode===2?gantt.clientHeight:1);syncBoardRows();
+    }
+  },{passive:false});
+  document.addEventListener('keydown',e=>{
+    if(!e.target.matches?.('.gantt-scroll')||!['ArrowLeft','ArrowRight'].includes(e.key))return;
+    e.preventDefault();moveBoard(e.target,e.key==='ArrowLeft'?-1:1);
+  });
   document.addEventListener('boardratiochange',fitBoard);
   document.addEventListener('boardresized',()=>{if(boardRefreshPending){boardRefreshPending=false;render();}});
   new ResizeObserver(fitBoard).observe($('#main'));
@@ -156,7 +200,7 @@
     $('#sidebar').innerHTML=`<div class="brand"><span class="brand-mark"><img src="logo.png" alt="" width="31" height="31"></span><span class="brand-label">成员进度</span></div><nav class="navigation">${[['students','users','成员'],['projects','folder','项目'],['archive','archive','归档'],['assistant','spark','GPT 聊天'],['wechat','chat','微信']].map(([v,i,l])=>`<button class="nav-button${view===v?' active':''}" data-action="view" data-view="${v}" ${view===v?'aria-current="page"':''} title="${l}">${icon(i)}<span class="nav-label">${l}</span></button>`).join('')}</nav><div class="sidebar-footer"><button class="nav-button" data-action="settings" title="设置">${icon('settings')}<span class="nav-label">设置</span></button><div class="local-status"><span class="status-dot"></span>资料保存在本机</div>${native?'':'<div class="preview-note">浏览器预览 · 刷新即重置</div>'}</div>`;
   }
   function header(title,subtitle,count,extra='') {
-    return `<header class="page-header"><div><div class="heading-line"><h1>${esc(title)}</h1>${count==null?'':`<span class="count">${count}</span>`}</div></div><div class="header-actions"><div class="search-wrap">${icon('search')}<input type="search" data-focus="search" data-input="search" placeholder="${view==='archive'?'搜索记录与摘要':'搜索姓名、标签或任务'}" value="${attr(search)}" aria-label="搜索"></div><button data-action="alarms" title="全局、成员与项目提醒">${icon('bell')}提醒</button>${extra}</div></header>`;
+    return `<header class="page-header"><div><div class="heading-line"><h1>${esc(title)}</h1>${count==null?'':`<span class="count">${count}</span>`}</div></div><div class="header-actions"><div class="search-wrap">${icon('search')}<input type="search" data-focus="search" data-input="search" placeholder="${view==='archive'?'搜索已归档成员或项目':view==='projects'?'搜索项目、成员或任务':'搜索姓名、标签或任务'}" value="${attr(search)}" aria-label="搜索"></div><button data-action="alarms" title="全局、成员与项目提醒">${icon('bell')}提醒</button>${extra}</div></header>`;
   }
   function renderMain() {
     if(composing||compositionFrame){compositionMainPending=true;return;}
@@ -166,7 +210,13 @@
     else if(view==='wechat') window.WeChatModule.mount($('#main'));
     else renderArchives();
   }
-  function showView(next) {view=next;search='';inlineAdd=null;renderSidebar();renderMain();fitBoard();const board=$('.gantt-scroll');if(board)board.scrollLeft=Math.max(0,(timelineRange().today-2)*dayWidth);}
+  function showView(next) {
+    view=next;search='';inlineAdd=null;
+    if(view==='students')boardRange=calendar.initialRange(todayKey());
+    renderSidebar();renderMain();fitBoard();
+    const board=$('.gantt-scroll');
+    if(board)calendar.position(board,calendar.todayPosition(board,boardRange,dayWidth));
+  }
   function studentMatches(s) {const q=search.trim().toLowerCase();return !q||[s.name,s.grade,s.bio,s.currentSummary,...s.tags||[],...scopeTasks('student',s.id).map(t=>t.title)].join(' ').toLowerCase().includes(q);}
   function editable(s,field,location,options={}) {
     const value=field==='tags'?(s.tags||[]).join('; '):String(s[field]||''),display=options.display??value;
@@ -198,11 +248,72 @@
     })();
     return edit.promise;
   }
+  function refreshCalendarDate(){
+    if(view==='students'&&boardRange.anchor!==todayKey()&&!timelineGesture&&!studentGesture&&!window.BoardSplit.dragging)render();
+  }
+  window.addEventListener('focus',refreshCalendarDate);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshCalendarDate();});
+  setInterval(()=>{if(!document.hidden)refreshCalendarDate();},60000);
   function timelineRange() {
-    let start=addDays(todayKey(),-7),end=addDays(todayKey(),35);
-    db.tasks.forEach(t=>{[t.start,t.due].filter(Boolean).forEach(d=>{if(d<start)start=d;if(d>end)end=d;});});
-    db.alarms.forEach(a=>{[a.enabled?a.when:null,a.lastTriggeredWhen].filter(Boolean).forEach(when=>{if(!Number.isFinite(new Date(when).getTime()))return;const d=dateKey(when);if(d<start)start=d;if(d>end)end=d;});});
-    const days=Math.max(1,Math.min(7300,daysBetween(end,start)+1));return {start,days,today:daysBetween(todayKey(),start)};
+    const now=todayKey();
+    if(boardRange.anchor!==now)boardRange=calendar.initialRange(now);
+    return boardRange;
+  }
+  function boardContent(students,range,layouts){
+    const columns=calendar.columns(range),months=[];
+    for(const column of columns){
+      if(!months.length||column.day===1)months.push({...column,span:0});
+      months.at(-1).span++;
+    }
+    const bands=months.map(m=>`<div class="date-month" style="grid-column:span ${m.span}">
+      <span>${m.span>3?m.year+' 年 ':''}${m.month}月</span></div>`).join('');
+    const dates=columns.map(c=>`<button class="date-cell ${c.classes}" data-action="date-alarm" data-date="${c.date}"
+      title="${c.date} · 点击添加全局提醒" aria-label="${c.date} 添加全局提醒" ${c.date===range.anchor?'aria-current="date"':''}>
+      <strong>${c.day}</strong>${'日一二三四五六'[c.weekday]}</button>`).join('');
+    return `<div class="date-header">${bands}${dates}</div>${students.map(s=>timelineRow(s,range,layouts.get(s.id),columns)).join('')}`;
+  }
+  function extendBoard(scroller,direction) {
+    if(!scroller?.isConnected)return;
+    const left=scroller.scrollLeft,top=scroller.scrollTop,board=scroller.closest('.board');
+    const focused=scroller.contains(document.activeElement)?document.activeElement:null;
+    const restoreFocus=focused?.matches('.date-cell,.timeline-day')?
+      {date:focused.dataset.date,member:focused.dataset.studentId}:null;
+    const fixed=[...board.querySelectorAll('.student-row')],listTop=board.querySelector('.student-list').getBoundingClientRect().top;
+    const first=fixed.find(row=>row.getBoundingClientRect().bottom>listTop);
+    const previousTop=first?.offsetTop;
+    const roster=new Map(db.students.map(s=>[s.id,s]));
+    const students=fixed.map(row=>roster.get(row.dataset.studentId));
+    if(students.some(s=>!s))return;
+    const range=boardRange=direction?calendar.extendWeek(boardRange,direction):calendar.initialRange(todayKey());
+    const layouts=new Map(students.map(s=>[s.id,studentLayout(s,range)]));
+    scroller.dataset.anchor=range.anchor;
+    board.style.setProperty('--days',range.days);board.style.setProperty('--today',range.today);
+    fixed.forEach(row=>row.style.setProperty('--row-height',`${layouts.get(row.dataset.studentId).height}px`));
+    // Keep the native scrollbar and left-hand editors mounted, even on a thumb drag.
+    scroller.querySelector('.gantt-inner').innerHTML=boardContent(students,range,layouts);
+    board.style.setProperty('--gantt-scrollbar',`${Math.max(0,scroller.offsetHeight-scroller.clientHeight)}px`);
+    calendar.position(scroller,direction?left+(direction<0?7*dayWidth:0):calendar.todayPosition(scroller,range,dayWidth));
+    scroller.scrollTop=top+(first?first.offsetTop-previousTop:0);
+    syncBoardRows();
+    if(restoreFocus){
+      const {date,member}=restoreFocus;
+      const target=scroller.querySelector(member?`.timeline-day[data-date="${date}"][data-student-id="${CSS.escape(member)}"]`:`.date-cell[data-date="${date}"]`);
+      (target||scroller).focus({preventScroll:true});
+    }
+    const g=timelineGesture;
+    if(g&&g.scroller===scroller){
+      if(direction<0){g.startDay+=7;g.endDay+=7;}
+      g.timeline=scroller.querySelector(`.timeline[data-student-id="${CSS.escape(g.timeline.dataset.studentId)}"]`);
+      g.bar=g.task?g.timeline.querySelector(`.task-bar[data-task-id="${CSS.escape(g.task.id)}"]`):null;
+      if(g.selection)g.timeline.append(g.selection);
+      if(g.moved)drawGesture(g,g.lastX);
+    }
+  }
+  function moveBoard(scroller,days) {
+    const delta=days*dayWidth;
+    if(scroller.scrollLeft+delta<0||scroller.scrollLeft+delta+scroller.clientWidth>scroller.scrollWidth)
+      extendBoard(scroller,Math.sign(days));
+    scroller.scrollLeft+=delta;
   }
   function studentLayout(s,range) {
     const tasks=scopeTasks('student',s.id),packed=window.GanttLayout.packTasks(tasks,range);
@@ -226,8 +337,7 @@
   }
   function renderStudents() {
     const students=db.students.filter(studentMatches),range=timelineRange(),layouts=new Map(students.map(s=>[s.id,studentLayout(s,range)]));
-    const dates=Array.from({length:range.days},(_,i)=>{const d=addDays(range.start,i),n=fromDate(d);return `<button class="date-cell${d===todayKey()?' today':''}${[0,6].includes(n.getDay())?' weekend':''}" data-action="date-alarm" data-date="${d}" title="${d} · 点击添加全局提醒"><strong>${n.getDate()===1?`${n.getMonth()+1}/1`:n.getDate()}</strong>${['日','一','二','三','四','五','六'][n.getDay()]}</button>`;}).join('');
-    $('#main').innerHTML=header('成员','',db.students.length,`<button class="primary" data-action="new-student">${icon('plus')}成员</button>`)+`<div class="page-content students-page">${db.students.length===0?empty('users','从第一位成员开始','只需一个姓名。','new-student','添加成员'):students.length===0?'<div class="no-results">没有找到匹配的成员。</div>':`<div class="board-controls"><span>${fromDate(todayKey()).toLocaleDateString('zh-CN',{year:'numeric',month:'long',day:'numeric',weekday:'long'})}</span><div class="board-controls-right"><span class="today-dot">今天</span><button class="small ghost" data-action="today">回到今天</button></div></div><div class="board" style="--days:${range.days};--today:${range.today};--day:${dayWidth}px"><div class="student-fixed"><div class="board-header-label" title="拖动左侧圆点排序；点击姓名打开归档；其他文字点击编辑">成员 / 当前进展</div><div class="student-list">${students.map(s=>studentRow(s,layouts.get(s.id))).join('')}</div></div><div class="gantt-scroll" aria-label="任务日期时间线" title="Ctrl + 鼠标滚轮调整日期宽度"><div class="gantt-inner"><div class="date-header">${dates}</div>${students.map(s=>timelineRow(s,range,layouts.get(s.id))).join('')}</div></div></div>`}</div>`;
+    $('#main').innerHTML=header('成员','',db.students.length,`<button class="primary" data-action="new-student">${icon('plus')}成员</button>`)+`<div class="page-content students-page">${db.students.length===0?empty('users','从第一位成员开始','只需一个姓名。','new-student','添加成员'):students.length===0?'<div class="no-results">没有找到匹配的成员。</div>':`<div class="board-controls"><span>${fromDate(todayKey()).toLocaleDateString('zh-CN',{year:'numeric',month:'long',day:'numeric',weekday:'long'})}</span><div class="board-controls-right"><button class="week-step" data-action="week-step" data-step="-7" aria-label="向前一周" title="向前一周">‹</button><button class="small ghost" data-action="today" title="恢复默认日期范围">回到今天</button><button class="week-step" data-action="week-step" data-step="7" aria-label="向后一周" title="向后一周">›</button></div></div><div class="board" style="--days:${range.days};--today:${range.today};--day:${dayWidth}px"><div class="student-fixed"><div class="board-header-label" title="拖动左侧圆点排序；点击姓名查看成员信息和任务；其他文字点击编辑">成员 / 当前进展</div><div class="student-list">${students.map(s=>studentRow(s,layouts.get(s.id))).join('')}</div></div><div class="gantt-scroll" tabindex="0" data-anchor="${range.anchor}" aria-label="甘特图，左右滚动到边缘自动延伸一周" title="Shift + 滚轮横向滚动，Ctrl + 滚轮调整列宽"><div class="gantt-inner">${boardContent(students,range,layouts)}</div></div></div>`}</div>`;
   }
   function studentRow(s,layout) {
     const tasks=scopeTasks('student',s.id),active=tasks.filter(t=>!t.done),undated=tasks.filter(t=>!t.start&&!t.due);
@@ -237,76 +347,112 @@
     const projects=db.projects.filter(p=>(p.studentIds||[]).includes(s.id));
     const footer=projects.length||warnings.length||undated.length?`<div class="student-row-footer">${projects.length?`<div class="student-project-strip" title="所属项目 · 可横向滚动查看全部" aria-label="${attr(s.name)}参与的项目">${projects.map(p=>`<button class="student-project-chip" data-project-id="${attr(p.id)}" data-action="open-student-project" data-id="${attr(p.id)}" title="${attr(p.name)} · 打开项目">${icon('folder')}<span>${esc(p.name)}</span></button>`).join('')}</div>`:''}${warnings.length?`<div class="inline-warnings">${warnings.join('')}</div>`:''}${undated.length?`<button class="task-count" data-action="student-tasks" data-id="${attr(s.id)}" title="查看还未安排日期的任务">${undated.length} 项待排期</button>`:''}</div>`:'';
     const summary=s.currentSummary||(active.length?active.map(t=>t.title).join('；'):'');
-    return `<section class="student-row${inlineEdit?.id===s.id&&inlineEdit.location==='main'?' editing':''}" data-student-id="${attr(s.id)}" style="--row-height:${layout.height}px"><button class="student-drag-handle" data-focus="drag-student-${attr(s.id)}" data-action="reorder-student" data-id="${attr(s.id)}" title="拖动排序；也可按上下方向键调整" aria-label="拖动调整${attr(s.name)}的顺序">${icon('grip')}</button><div class="student-info"><div class="student-heading"><button class="student-name" data-action="archive" data-scope-type="student" data-scope-id="${attr(s.id)}" title="归档、任务和成员信息">${esc(s.name)}</button>${editable(s,'grade','main',{className:'grade',placeholder:'+年级'})}${editable(s,'tags','main',{className:'student-meta',placeholder:'标签'})}${editable(s,'currentSummary','main',{className:'current-summary',display:summary,multiline:true,placeholder:'当前进展'})}${['pending','running'].includes(s.summaryStatus)?'<span class="summary-pill" title="GPT 正在整理摘要"><span class="spinner"></span></span>':s.summaryStatus==='error'?`<button class="summary-error" data-action="archive" data-scope-type="student" data-scope-id="${attr(s.id)}" title="摘要未生成，点击查看">摘要待重试</button>`:''}${reminderChip(s,alarms)}</div>${footer}</div></section>`;
+    return `<section class="student-row${inlineEdit?.id===s.id&&inlineEdit.location==='main'?' editing':''}" data-student-id="${attr(s.id)}" style="--row-height:${layout.height}px"><button class="student-drag-handle" data-focus="drag-student-${attr(s.id)}" data-action="reorder-student" data-id="${attr(s.id)}" title="拖动排序；也可按上下方向键调整" aria-label="拖动调整${attr(s.name)}的顺序">${icon('grip')}</button><div class="student-info"><div class="student-heading"><button class="student-name" data-action="student-profile" data-id="${attr(s.id)}" title="成员信息和任务">${esc(s.name)}</button>${editable(s,'grade','main',{className:'grade',placeholder:'+年级'})}${editable(s,'tags','main',{className:'student-meta',placeholder:'标签'})}${editable(s,'currentSummary','main',{className:'current-summary',display:summary,multiline:true,placeholder:'当前进展'})}${reminderChip(s,alarms)}</div>${footer}</div></section>`;
   }
-  function timelineRow(s,range,layout) {
+  function timelineRow(s,range,layout,columns) {
     const byDate=new Map(layout.reminders.map(d=>[d.date,d]));
-    const dates=Array.from({length:range.days},(_,i)=>{const date=addDays(range.start,i),day=byDate.get(date),description=day?reminderDescription(day.alarms):'';return `<button class="timeline-day${day?' has-reminder':''}${day?.alarms.every(x=>x.scopeType==='global')?' global-reminder':''}${day?.alarms.some(x=>x.scopeType==='project')?' project-reminder':''}" style="--offset:${i}" data-action="timeline-date" data-date="${date}" data-student-id="${attr(s.id)}" aria-label="${attr(s.name)} ${date}${day?' '+attr(description):' 添加提醒'}" title="${date}${day?'\n'+attr(description):''}\n点击添加提醒，拖动创建任务"></button>`;}).join('');
+    const dates=columns.map(({date,classes},i)=>{const day=byDate.get(date),description=day?reminderDescription(day.alarms):'';return `<button class="timeline-day ${classes}${day?' has-reminder':''}${day?.alarms.every(x=>x.scopeType==='global')?' global-reminder':''}${day?.alarms.some(x=>x.scopeType==='project')?' project-reminder':''}" style="--offset:${i}" data-action="timeline-date" data-date="${date}" data-student-id="${attr(s.id)}" aria-label="${attr(s.name)} ${date}${day?' '+attr(description):' 添加提醒'}" title="${date}${day?'\n'+attr(description):''}\n点击添加提醒，拖动创建任务"></button>`;}).join('');
     const markers=layout.reminders.map(day=>day.alarms.map((entry,rowIndex)=>`<button class="timeline-reminder reminder-${attr(entry.scopeType)}${entry.fired?' reminder-fired':''}${window.ReminderDisplay.isToday(entry.when)?' reminder-today':''}" style="--offset:${day.offset};--reminder-row:${rowIndex}" data-action="edit-alarm" data-id="${attr(entry.alarm.id)}" data-alarm-id="${attr(entry.alarm.id)}" data-student-id="${attr(s.id)}" data-date="${day.date}" data-when="${attr(entry.when)}" data-row-index="${rowIndex}" title="${attr(reminderDescription([entry]))}\n点击修改提醒" aria-label="${day.date} ${attr(reminderDescription([entry]))}"><span class="timeline-reminder-time">${humanTime(entry.when)}</span><span class="timeline-reminder-title">${esc(entry.alarm.title)}</span></button>`).join('')).join('');
-    return `<div class="timeline-row" data-student-id="${attr(s.id)}" style="--row-height:${layout.height}px;--reminder-height:${layout.reminderHeight}px"><div class="timeline${layout.reminders.length?' with-reminders':''}" data-student-id="${attr(s.id)}" data-range-start="${range.start}" data-range-days="${range.days}">${dates}<span class="today-line"></span>${markers}${layout.lanes.map((lane,i)=>`<div class="task-lane" data-lane="${i}">${lane.map(item=>timelineTask(item.task,s.id,item)).join('')}</div>`).join('')}</div></div>`;
+    return `<div class="timeline-row" data-student-id="${attr(s.id)}" style="--row-height:${layout.height}px;--reminder-height:${layout.reminderHeight}px"><div class="timeline${layout.reminders.length?' with-reminders':''}" data-student-id="${attr(s.id)}" data-range-start="${range.start}" data-range-days="${range.days}">${dates}<span class="today-line"></span>${markers}${layout.lanes.map((lane,i)=>`<div class="task-lane" data-lane="${i}">${lane.map(item=>timelineTask(item.task,item)).join('')}</div>`).join('')}</div></div>`;
   }
-  function timelineTask(t,studentId,{offset,span}) {
-    const classes=[t.done?'done':'',isOverdue(t)?'overdue':'',isBlocked(t)?'blocked':'',span===1?'single-day':''].join(' ');
-    return `<div class="task-bar ${classes}" data-task-id="${attr(t.id)}" style="--offset:${offset};--span:${span}" title="${attr(t.title)} · ${attr(t.start||t.due)}${t.start&&t.due?` — ${attr(t.due)}`:''} · 拖动改期，拖两端调整日期"><span class="task-resize start" data-resize="start" title="拖动调整开始日期"></span><button class="task-check${t.done?' checked':''}" data-action="toggle-task" data-id="${attr(t.id)}" aria-label="${t.done?'恢复任务':'完成任务'}：${attr(t.title)}">${t.done?icon('check'):''}</button><button class="task-title" data-action="edit-task" data-id="${attr(t.id)}">${esc(t.title)}</button>${!t.done?`<button class="task-archive" data-action="archive-task" data-id="${attr(t.id)}" data-scope-type="student" data-scope-id="${attr(studentId)}" title="提交归档并完成">${icon('archive')}</button>`:''}<span class="task-resize end" data-resize="due" title="拖动调整截止日期"></span></div>`;
+  function timelineTask(t,{offset,span,clippedStart,clippedEnd}) {
+    const classes=[t.done?'done':'',isOverdue(t)?'overdue':'',isBlocked(t)?'blocked':'',span===1?'single-day':'',clippedStart?'continues-left':'',clippedEnd?'continues-right':''].join(' ');
+    return `<div class="task-bar ${classes}" data-task-id="${attr(t.id)}" style="--offset:${offset};--span:${span}" title="${attr(t.title)} · ${attr(t.start||t.due)}${t.start&&t.due?` — ${attr(t.due)}`:''} · 拖动改期，拖两端调整日期">${clippedStart?'':'<span class="task-resize start" data-resize="start" title="拖动调整开始日期"></span>'}<span class="task-caption"><button class="task-check${t.done?' checked':''}" data-action="toggle-task" data-id="${attr(t.id)}" aria-label="${t.done?'恢复任务':'完成任务'}：${attr(t.title)}">${t.done?icon('check'):''}</button><button class="task-title" data-action="edit-task" data-id="${attr(t.id)}">${esc(t.title)}</button></span>${clippedEnd?'':'<span class="task-resize end" data-resize="due" title="拖动调整截止日期"></span>'}</div>`;
   }
   function taskAdd(type,id,compact=false) {
     return `<form class="${compact?'inline-task-add':'wide-task-add'}" data-form="task-add" data-scope-type="${type}" data-scope-id="${attr(id)}"><input name="title" data-focus="task-add-${attr(scopeKey(type,id))}" placeholder="写下任务，Enter 添加" value="${attr(taskDrafts.get(scopeKey(type,id))||'')}" aria-label="新任务" maxlength="500" autocomplete="off" required><button${compact?'':' class="small"'} type="submit" title="添加任务">${icon('plus')}${compact?'':'添加'}</button></form>`;
   }
   function simpleTasks(type,id) {
-    if(isArchived(type,id))return '<p class="quiet-note">已删除成员的任务不再显示。</p>';
+    if(isArchived(type,id))return '<p class="quiet-note">恢复后可查看任务。</p>';
     const tasks=scopeTasks(type,id),ordered=[...tasks.filter(t=>!t.done),...tasks.filter(t=>t.done)];
-    return `<div class="simple-task-list">${ordered.length?ordered.map(t=>`<div class="simple-task${t.done?' done':''}"><button class="task-check${t.done?' checked':''}" data-action="toggle-task" data-id="${attr(t.id)}" aria-label="${t.done?'恢复':'完成'}：${attr(t.title)}">${t.done?icon('check'):''}</button><button class="task-title" data-action="edit-task" data-id="${attr(t.id)}">${esc(t.title)}</button><div class="task-meta">${isOverdue(t)?'<span class="tag red">逾期</span>':''}${(t.tags||[]).map(s=>`<span class="tag${!t.done&&/受阻/.test(s)?' amber':''}">${esc(s)}</span>`).join('')}${t.due?`<span class="task-date-label">${shortDate(t.due)}</span>`:''}${!t.done?`<button class="task-archive" data-action="archive-task" data-id="${attr(t.id)}" data-scope-type="${type}" data-scope-id="${attr(id)}" title="归档后完成任务">归档</button>`:''}<button class="icon-button task-delete" data-action="delete-task" data-id="${attr(t.id)}" title="删除任务，可撤销">${icon('trash')}</button></div></div>`).join(''):''}</div>${taskAdd(type,id)}`;
+    return `<div class="simple-task-list">${ordered.length?ordered.map(t=>`<div class="simple-task${t.done?' done':''}"><button class="task-check${t.done?' checked':''}" data-action="toggle-task" data-id="${attr(t.id)}" aria-label="${t.done?'恢复':'完成'}：${attr(t.title)}">${t.done?icon('check'):''}</button><button class="task-title" data-action="edit-task" data-id="${attr(t.id)}">${esc(t.title)}</button><div class="task-meta">${isOverdue(t)?'<span class="tag red">逾期</span>':''}${(t.tags||[]).map(s=>`<span class="tag${!t.done&&/受阻/.test(s)?' amber':''}">${esc(s)}</span>`).join('')}${t.due?`<span class="task-date-label">${shortDate(t.due)}</span>`:''}<button class="icon-button task-delete" data-action="delete-task" data-id="${attr(t.id)}" title="删除任务，可撤销">${icon('trash')}</button></div></div>`).join(''):''}</div>${taskAdd(type,id)}`;
   }
   function renderProjects() {
     const q=search.trim().toLowerCase(),projects=db.projects.filter(p=>[p.name,p.currentSummary,...scopeTasks('project',p.id).map(t=>t.title),...(p.studentIds||[]).map(id=>context('student',id)?.name||'')].join(' ').toLowerCase().includes(q));
     if(!projects.some(p=>p.id===selectedProject))selectedProject=projects[0]?.id||null;
     const p=context('project',selectedProject);
-    $('#main').innerHTML=header('项目','几位成员，一起推进一件事。',db.projects.length,`<button class="primary" data-action="new-project">${icon('plus')}项目</button>`)+`<div class="page-content">${db.projects.length===0?empty('folder','把相关成员放进一个项目','取个名字、选好成员，任务和归档就能共享。','new-project','新建项目'):!projects.length?'<div class="no-results">没有匹配的项目。</div>':`<div class="project-layout"><div class="project-list">${projects.map(p=>`<button class="project-item${selectedProject===p.id?' selected':''}" data-action="select-project" data-id="${attr(p.id)}"><span class="project-icon">${icon('folder')}</span><span class="project-item-text"><strong>${esc(p.name)}</strong><span class="project-member-count">${(p.studentIds||[]).length} 位成员</span></span></button>`).join('')}</div><section class="project-detail"><div class="project-title-row"><h2>${esc(p.name)}</h2><div class="header-actions"><button class="small" data-action="project-alarm" data-id="${attr(p.id)}" title="提醒项目成员">${icon('bell')}提醒</button><button class="icon-button" data-action="edit-project" data-id="${attr(p.id)}" title="修改项目">${icon('edit')}</button><button class="primary small" data-action="archive" data-scope-type="project" data-scope-id="${attr(p.id)}">${icon('archive')}归档</button></div></div><div class="project-members">${(p.studentIds||[]).map(id=>context('student',id)).filter(Boolean).map(s=>`<button class="tag" data-action="student-profile" data-id="${attr(s.id)}">${esc(s.name)}</button>`).join('')||'<span class="quiet-note">尚未选择成员</span>'}</div>${p.currentSummary?`<div class="project-summary">${esc(p.currentSummary)}</div>`:''}<div class="section-heading"><h3>共同任务</h3></div>${simpleTasks('project',p.id)}</section></div>`}</div>`;
+    $('#main').innerHTML=header('项目','几位成员，一起推进一件事。',db.projects.length,`<button class="primary" data-action="new-project">${icon('plus')}项目</button>`)+`<div class="page-content">${db.projects.length===0?empty('folder','把相关成员放进一个项目','选好成员，一起跟进项目任务。','new-project','新建项目'):!projects.length?'<div class="no-results">没有匹配的项目。</div>':`<div class="project-layout"><div class="project-list">${projects.map(p=>`<button class="project-item${selectedProject===p.id?' selected':''}" data-action="select-project" data-id="${attr(p.id)}"><span class="project-icon">${icon('folder')}</span><span class="project-item-text"><strong>${esc(p.name)}</strong><span class="project-member-count">${(p.studentIds||[]).length} 位成员</span></span></button>`).join('')}</div><section class="project-detail"><div class="project-title-row"><h2>${esc(p.name)}</h2><div class="header-actions"><button class="small" data-action="project-alarm" data-id="${attr(p.id)}" title="提醒项目成员">${icon('bell')}提醒</button><button class="icon-button" data-action="edit-project" data-id="${attr(p.id)}" title="修改项目">${icon('edit')}</button></div></div><div class="project-members">${(p.studentIds||[]).map(id=>context('student',id)).filter(Boolean).map(s=>`<button class="tag" data-action="student-profile" data-id="${attr(s.id)}">${esc(s.name)}</button>`).join('')||'<span class="quiet-note">尚未选择成员</span>'}</div>${p.currentSummary?`<div class="project-summary">${esc(p.currentSummary)}</div>`:''}<div class="section-heading"><h3>共同任务</h3></div>${simpleTasks('project',p.id)}</section></div>`}</div>`;
   }
   function renderArchives() {
     const q=search.trim().toLowerCase();
-    const scopes=[...[...db.students,...db.archivedStudents||[]].map(s=>({...s,type:'student',archived:isArchived('student',s.id)})),...db.projects.map(p=>({...p,type:'project'}))].map(s=>({...s,messages:scopeMessages(s.type,s.id)})).filter(s=>s.messages.length).filter(s=>archiveFilter==='all'||s.type===archiveFilter).filter(s=>!q||[s.name,s.currentSummary,...s.messages.map(m=>m.text),...s.messages.flatMap(m=>(m.attachments||[]).map(a=>a.name))].join(' ').toLowerCase().includes(q)).sort((a,b)=>new Date(b.messages.at(-1).createdAt)-new Date(a.messages.at(-1).createdAt));
-    $('#main').innerHTML=header('归档','文字、文件和自动摘要，沿时间保留。',null)+`<div class="page-content"><div class="archive-filter">${[['all','全部'],['student','成员'],['project','项目']].map(([v,l])=>`<button class="${archiveFilter===v?'active':''}" data-action="archive-filter" data-filter="${v}">${l}</button>`).join('')}</div>${!scopes.length?empty('archive',q?'没有找到匹配的记录':'随手记录，自动归档',q?'试试成员姓名、项目名或记录中的关键词。':'点击成员姓名，发送文字或文件。'): `<div class="archive-list">${scopes.map(s=>{const m=s.messages.at(-1);return `<button class="archive-card" data-action="archive" data-scope-type="${s.type}" data-scope-id="${attr(s.id)}"><span class="avatar">${s.type==='project'?icon('folder'):esc(s.name.slice(-1))}</span><span class="archive-card-body"><span class="archive-card-heading"><strong>${esc(s.name)} ${s.archived?'<span class="tag">已删除</span>':''}<span class="grade">${s.type==='project'?'项目':esc(s.grade)}</span></strong><time>${humanTime(m.createdAt,true)}</time></span><p>${esc(s.currentSummary||m.text||(m.attachments||[]).map(a=>a.name).join('、'))}</p></span>${icon('arrow')}</button>`;}).join('')}</div>`}</div>`;
+    const records=['student','project'].flatMap(type=>archivedRecords(type).map(record=>({...record,type})));
+    const visible=records.filter(r=>archiveFilter==='all'||r.type===archiveFilter)
+      .filter(r=>!q||[r.name,r.grade,r.bio,r.currentSummary,...(r.tags||[])].join(' ').toLowerCase().includes(q))
+      .sort((a,b)=>(Date.parse(b.archivedAt||b.deletedAt)||0)-(Date.parse(a.archivedAt||a.deletedAt)||0));
+    const filters=[['all','全部'],['student','成员'],['project','项目']].map(([value,label])=>
+      `<button class="${archiveFilter===value?'active':''}" aria-pressed="${archiveFilter===value}" data-action="archive-filter" data-filter="${value}">${label}</button>`).join('');
+    const cards=visible.map(item=>{
+      const stamp=item.archivedAt||item.deletedAt, label=recordLabel(item.type);
+      const detail=[item.type==='student'?item.grade:'',item.currentSummary].filter(Boolean).join(' · ');
+      return `<article class="archive-card archived-record" data-record-id="${attr(item.id)}">
+        <span class="avatar">${item.type==='project'?icon('folder'):esc(item.name.slice(-1))}</span>
+        <div class="archive-card-body"><div class="archive-card-heading"><strong>${esc(item.name)} <span class="grade">${label}</span></strong>
+          ${stamp?`<time datetime="${attr(stamp)}">${dateKey(stamp)} 归档</time>`:''}</div>${detail?`<p>${esc(detail)}</p>`:''}</div>
+        <button class="small" data-action="restore-record" data-scope-type="${item.type}" data-id="${attr(item.id)}" aria-label="恢复${label} ${attr(item.name)}">恢复</button>
+      </article>`;
+    }).join('');
+    const noRows=q?empty('archive','没有找到匹配的成员或项目','试试姓名、项目名或标签。'):
+      empty('archive',archiveFilter==='all'?'还没有归档的成员或项目':`没有已归档的${recordLabel(archiveFilter)}`,'在成员信息或编辑项目中归档后，可在这里恢复。');
+    $('#main').innerHTML=header('归档','',records.length)+`<div class="page-content"><div class="archive-filter">${filters}</div>${cards?`<div class="archive-list">${cards}</div>`:noRows}</div>`;
   }
-  function draft() {if(!drawer)return {text:'',files:[]};const k=scopeKey(drawer.type,drawer.id);if(!drafts.has(k))drafts.set(k,{text:'',files:[]});return drafts.get(k);}
-  function openArchive(type,id,taskId=null) {
+  function archiveButton(type,id,extra='') {
+    return id?`<button class="small archive-record-button ${extra}" type="button" data-action="archive-record" data-scope-type="${type}" data-id="${attr(id)}">${icon('archive')}归档${recordLabel(type)}</button>`:'';
+  }
+  function openDetail(type,id,tab='tasks') {
+    if(!context(type,id)||isArchived(type,id)){toast('这条记录已归档或不存在');return;}
+    drawer={type,id,tab};renderDrawer();
+  }
+  function openMaterials(type,id) {
     if(!context(type,id))return;
-    drawer={type,id,tab:'archive',taskId};renderDrawer();setTimeout(()=>{const c=$('.chat-messages');if(c)c.scrollTop=c.scrollHeight;$('#chat-input')?.focus();},0);
+    drawer={type,id,tab:'materials'};renderDrawer();
+    const panel=$('.chat-messages');if(panel)panel.scrollTop=panel.scrollHeight;
   }
   function renderDrawer() {
-    if(!drawer){$('#drawer-root').innerHTML='';return;}
-    const s=context(drawer.type,drawer.id);if(!s){drawer=null;$('#drawer-root').innerHTML='';return;}
-    const d=draft(),t=db.tasks.find(t=>t.id===drawer.taskId),sending=busy.has('chat-send'),archived=isArchived(drawer.type,drawer.id);
-    if(archived&&drawer.tab==='tasks')drawer.tab='archive';
-    const head=`<div class="drawer-header"><div class="drawer-title-row"><div class="drawer-person"><div class="avatar">${drawer.type==='project'?icon('folder'):esc(s.name.slice(-1))}</div><div><h2>${drawer.type==='student'?editable(s,'name','drawer-head',{className:'profile-name'}):esc(s.name)}${archived?' <span class="tag">已删除</span>':''}</h2>${drawer.type==='project'?'<span class="grade">项目归档</span>':editable(s,'grade','drawer-head',{className:'grade',placeholder:'+年级'})}</div></div><div class="drawer-header-actions">${drawer.tab==='archive'?`<button class="small reference-archive" data-action="reference-archive" title="将整个归档作为GPT聊天的引用；不会自动发送">${icon('spark')}引用整个归档</button>`:''}${!archived?`<button class="icon-button" data-action="${drawer.type==='project'?'project-alarm':'student-alarm'}" data-id="${attr(s.id)}" title="${drawer.type==='project'?'项目':'成员'}提醒">${icon('bell')}</button>`:''}<button class="icon-button" data-action="close-drawer" title="关闭">${icon('close')}</button></div></div><div class="drawer-tabs"><button class="${drawer.tab==='archive'?'active':''}" data-action="drawer-tab" data-tab="archive">归档</button>${archived?'':`<button class="${drawer.tab==='tasks'?'active':''}" data-action="drawer-tab" data-tab="tasks">任务</button>`}${drawer.type==='student'?`<button class="${drawer.tab==='profile'?'active':''}" data-action="drawer-tab" data-tab="profile">成员信息</button>`:''}</div></div>`;
+    const s=drawer&&context(drawer.type,drawer.id);
+    const materials=drawer?.tab==='materials';
+    if(!s||(!materials&&isArchived(drawer.type,drawer.id))){drawer=null;$('#drawer-root').innerHTML='';return;}
+    const student=drawer.type==='student',editableName=student&&!materials;
+    const tabs=!materials&&student?`<div class="drawer-tabs">${[['profile','成员信息'],['tasks','任务']].map(([tab,label])=>
+      `<button class="${drawer.tab===tab?'active':''}" data-action="drawer-tab" data-tab="${tab}">${label}</button>`).join('')}</div>`:'';
+    const head=`<div class="drawer-header"><div class="drawer-title-row"><div class="drawer-person">
+      <div class="avatar">${student?esc(s.name.slice(-1)):icon('folder')}</div>
+      <div><h2>${editableName?editable(s,'name','drawer-head',{className:'profile-name'}):esc(s.name)}</h2>
+      ${editableName?editable(s,'grade','drawer-head',{className:'grade',placeholder:'+年级'}):`<span class="grade">${materials?'历史资料':'项目任务'}</span>`}</div></div>
+      <div class="drawer-header-actions">${materials?'':`<button class="icon-button" data-action="${student?'student-alarm':'project-alarm'}" data-id="${attr(s.id)}" title="${recordLabel(drawer.type)}提醒">${icon('bell')}</button>`}
+      <button class="icon-button" data-action="close-drawer" title="关闭">${icon('close')}</button></div></div>${tabs}</div>`;
     let content;
-    if(drawer.tab==='profile')content=`<div class="drawer-profile"><div class="profile-field"><label>meta 标签</label>${editable(s,'tags','profile',{className:'student-meta',placeholder:'添加标签'})}</div><div class="profile-field"><label>bio · 当前研究主题</label>${editable(s,'bio','profile',{className:'profile-paragraph',placeholder:'填写当前研究主题',multiline:true})}</div><div class="profile-field"><label>当前进展</label>${editable(s,'currentSummary','profile',{className:'profile-paragraph',placeholder:'填写当前进展',multiline:true})}</div>${archived?'':`<div class="profile-buttons"><button class="small danger" data-action="delete-student" data-id="${attr(s.id)}">${icon('trash')}删除成员</button></div>`}</div>`;
-    else if(drawer.tab==='tasks')content=`<div class="drawer-profile">${simpleTasks(drawer.type,drawer.id)}</div>`;
-    else {
-      const messages=scopeMessages(drawer.type,drawer.id);let lastDate='';
-      const bubbles=messages.map(m=>{const date=dateKey(m.createdAt),sep=date!==lastDate?`<div class="chat-date">${fromDate(date).toLocaleDateString('zh-CN',{month:'long',day:'numeric',weekday:'long'})}</div>`:'';lastDate=date;return sep+messageBubble(m);}).join('');
-      const status=s.summaryStatus;
-      const statusHtml=archived?'':['pending','running'].includes(status)?`<div class="summary-state"><span class="spinner"></span>${status==='pending'?'稍后自动整理本次进展…':'GPT 正在整理摘要…'}</div>`:status==='error'?`<div class="summary-state error"><span>${esc(s.summaryError||'摘要未生成，原始记录已保存。')}</span><button class="text-button" data-action="retry-summary">重试</button></div>`:!db.settings.aiConfigured?'<div class="summary-state"><span>记录保存在本机。连接 GPT 后，发送内容会自动生成摘要。</span><button class="text-button" data-action="settings">连接 GPT</button></div>':'';
-      content=`<div class="chat-messages">${messages.length?bubbles:`<div class="chat-intro"><div class="intro-icon">${icon('chat')}</div><strong>像发消息一样记录进展</strong>发一段文字，或拖入文件。<br>GPT 自动整理摘要，并提取下一步任务。</div>`}${statusHtml}</div>${archived?'<div class="archived-notice">成员已删除 · 历史对话仍可整理</div>':`<div class="composer">${t&&!t.done?`<div class="task-context">${icon('archive')}<strong>${esc(t.title)}</strong><span>发送后完成</span><button class="icon-button" data-action="clear-task-context" title="仅归档，不完成任务">${icon('close')}</button></div>`:''}<div class="composer-top"><button data-action="pick-files">${icon('clip')}添加文件</button><span>${uploading?'正在读取附件…':'支持拖入文件 / 粘贴图片'}</span></div><input class="file-input" id="chat-files" type="file" multiple><div class="composer-files">${d.files.map((f,i)=>`<div class="draft-file">${icon('file')}<span>${esc(f.name)}</span><button data-action="remove-file" data-index="${i}" title="移除附件">${icon('close')}</button></div>`).join('')}</div><textarea id="chat-input" data-focus="chat-input" data-input="chat" placeholder="记下进展、反馈或下一步…" rows="2" aria-label="归档消息" ${sending?'disabled':''}>${esc(d.text)}</textarea><div class="composer-footer"><span class="composer-hint">Enter 发送 · Shift + Enter 换行</span><button class="primary" data-action="send-chat" ${sending||uploading||(!d.text.trim()&&!d.files.length)?'disabled':''}>${icon('send')}${sending?'保存中…':t&&!t.done?'提交并完成':'发送归档'}</button></div></div>`}`;
-    }
-    $('#drawer-root').innerHTML=`<div class="drawer-backdrop" data-action="close-drawer"></div><aside class="drawer" role="dialog" aria-modal="true" aria-label="${attr(s.name)}归档">${head}${content}${dragDepth>0?'<div class="drop-overlay">松开鼠标，添加到这条记录</div>':''}</aside>`;
+    if(materials){
+      let lastDate='';
+      const bubbles=scopeMessages(drawer.type,drawer.id).map(m=>{
+        const date=dateKey(m.createdAt),sep=date!==lastDate?`<div class="chat-date">${date}</div>`:'';
+        lastDate=date;return sep+messageBubble(m);
+      }).join('');
+      content=`<div class="chat-messages">${bubbles||'<p class="quiet-note">暂无历史资料。</p>'}</div>`;
+    }else if(drawer.tab==='profile'){
+      content=`<div class="drawer-profile">
+        <div class="profile-field"><label>meta 标签</label>${editable(s,'tags','profile',{className:'student-meta',placeholder:'添加标签'})}</div>
+        <div class="profile-field"><label>bio · 当前研究主题</label>${editable(s,'bio','profile',{className:'profile-paragraph',placeholder:'填写当前研究主题',multiline:true})}</div>
+        <div class="profile-field"><label>当前进展</label>${editable(s,'currentSummary','profile',{className:'profile-paragraph',placeholder:'填写当前进展',multiline:true})}</div>
+        <div class="profile-buttons">${archiveButton('student',s.id)}</div></div>`;
+    }else content=`<div class="drawer-profile">${simpleTasks(drawer.type,drawer.id)}</div>`;
+    $('#drawer-root').innerHTML=`<div class="drawer-backdrop" data-action="close-drawer"></div><aside class="drawer" role="dialog" aria-modal="true" aria-label="${attr(s.name)}${materials?'历史资料':'详情'}">${head}${content}</aside>`;
   }
-  function fileStatus(a) {return '原文件已归档';}
+  function fileStatus() {return '原文件已保存';}
   function fileSize(n) {return n>=1048576?`${(n/1048576).toFixed(1)} MB`:n>=1024?`${Math.ceil(n/1024)} KB`:`${n||0} B`;}
   function attachmentCard(a) {
     const image=/^image\/(png|jpeg|gif|webp|bmp)$/i.test(a.mime||'')||/\.(png|jpe?g|gif|webp|bmp)$/i.test(a.name||'');
     return `<button class="attachment-card ${image?'with-image':''}" data-action="open-file" data-id="${attr(a.id)}" title="${image?'打开图片':'打开附件'}">${image?`<img class="archive-image" loading="lazy" src="https://student-progress-media.local/archive-image/${encodeURIComponent(a.id)}" alt="${attr(a.name)}">`:`<span class="attachment-icon">${icon('file')}</span>`}<span class="attachment-info"><strong>${esc(a.name)}</strong><small>${fileSize(a.size)} · ${esc(fileStatus(a))}</small></span></button>`;
   }
   function messageBubble(m) {
-    const user=m.role==='user', suggestions=isArchived(drawer.type,drawer.id)?[]:m.suggestions||[];
-    return `<div class="chat-message ${user?'user':'assistant'}" data-message-id="${attr(m.id)}"><div class="chat-avatar">${user?'我':icon('spark')}</div><div class="bubble-wrap"><div class="bubble-meta"><span>${user?'我':'GPT · 自动摘要'}</span><time>${humanTime(m.createdAt)}</time><button class="message-delete" data-action="delete-message" data-id="${attr(m.id)}" title="删除这条对话，可撤销" aria-label="删除${user?'我的归档':'GPT 摘要'}">${icon('trash')}</button></div><div class="chat-bubble">${esc(m.text)}${(m.attachments||[]).map(attachmentCard).join('')}${(m.sourceReferences||[]).map(r=>`<button type="button" class="wc-source-reference" data-action="wechat-source" data-id="${attr(r.scopeId||r.referenceId||r.id)}" title="查看微信原始记录">${icon('chat')}<span>${esc(r.title||r.sourceTitle||'微信来源')}</span></button>`).join('')}${suggestions.length?`<div class="suggestion-label">下一步 · 点击加入任务</div><div class="suggestions">${suggestions.map((s,i)=>{const exists=scopeTasks(drawer.type,drawer.id).some(t=>t.title===s.title);return `<button class="suggestion-chip" data-action="add-suggestion" data-message-id="${attr(m.id)}" data-index="${i}" ${exists?'disabled':''}>${icon(exists?'check':'plus')}${esc(s.title)}${exists?' · 已加入':''}</button>`;}).join('')}</div>`:''}</div></div></div>`;
+    const user=m.role==='user';
+    return `<div class="chat-message ${user?'user':'assistant'}" data-message-id="${attr(m.id)}"><div class="chat-avatar">${user?'我':icon('spark')}</div><div class="bubble-wrap"><div class="bubble-meta"><span>${user?'我':'GPT · 自动摘要'}</span><time>${humanTime(m.createdAt)}</time></div><div class="chat-bubble">${esc(m.text)}${(m.attachments||[]).map(attachmentCard).join('')}${(m.sourceReferences||[]).map(r=>`<button type="button" class="wc-source-reference" data-action="wechat-source" data-id="${attr(r.scopeId||r.referenceId||r.id)}" title="查看微信原始记录">${icon('chat')}<span>${esc(r.title||r.sourceTitle||'微信来源')}</span></button>`).join('')}</div></div></div>`;
   }
   function inputField(label,name,value,placeholder='',type='text',required=false) {return `<div class="form-field"><label for="field-${name}">${label}</label><input id="field-${name}" name="${name}" data-modal-field="${name}" data-focus="modal-${name}" type="${type}" value="${attr(value)}" placeholder="${attr(placeholder)}" ${required?'required':''}></div>`;}
   function openStudent(id) {if(id&&isArchived('student',id))return;const s=context('student',id);modal={type:'student',values:{id:s?.id,name:s?.name||'',grade:s?.grade||'',tags:(s?.tags||[]).join('; '),bio:s?.bio||'',detailsOpen:!!s}};renderModal();setTimeout(()=>$('#field-name')?.focus(),0);}
-  function openProject(id) {const p=context('project',id);modal={type:'project',values:{id:p?.id,name:p?.name||'',studentIds:[...p?.studentIds||[]]}};renderModal();setTimeout(()=>$('#field-name')?.focus(),0);}
+  function openProject(id) {if(id&&isArchived('project',id))return;const p=context('project',id);modal={type:'project',values:{id:p?.id,name:p?.name||'',studentIds:[...p?.studentIds||[]]}};renderModal();setTimeout(()=>$('#field-name')?.focus(),0);}
   function openTask(id) {const t=db.tasks.find(t=>t.id===id);if(!t)return;modal={type:'task',values:{id,title:t.title,start:t.start||'',due:t.due||'',tags:(t.tags||[]).join('; '),detailsOpen:!!(t.start||t.due||(t.tags||[]).length)}};renderModal();setTimeout(()=>$('#field-title')?.focus(),0);}
   function defaultAlarm(studentId=null,projectId=null) {const d=new Date();d.setHours(d.getHours()+1,0,0,0);return {id:null,scope:projectId?`project:${projectId}`:studentId?`student:${studentId}`:'global',title:projectId?`跟进${context('project',projectId)?.name||'项目'}的进度`:studentId?`跟进${context('student',studentId)?.name||'成员'}的进度`:'查看成员进度',when:localInput(d),repeat:'once',intervalDays:1,monthDay:d.getDate()};}
-  function openAlarms(studentId=null,date=null,projectId=null) {if(studentId&&isArchived('student',studentId))return;const values=defaultAlarm(studentId,projectId);if(date){values.when=`${date}T${date===todayKey()?values.when.slice(11):'09:00'}`;values.monthDay=Number(date.slice(8,10));}modal={type:'alarms',filter:studentId||null,projectFilter:projectId||null,values};renderModal();}
+  function openAlarms(studentId=null,date=null,projectId=null) {if(studentId&&isArchived('student',studentId)||projectId&&isArchived('project',projectId))return;const values=defaultAlarm(studentId,projectId);if(date){values.when=`${date}T${date===todayKey()?values.when.slice(11):'09:00'}`;values.monthDay=Number(date.slice(8,10));}modal={type:'alarms',filter:studentId||null,projectFilter:projectId||null,values};renderModal();}
   function editAlarm(id) {
     const alarm=db.alarms.find(a=>a.id===id);if(!alarm)return;
     if(modal?.type!=='alarms')openAlarms(alarm.studentId,null,alarm.projectId);
@@ -335,13 +481,17 @@
     if(modal.type==='student') {
       title=v.id?'编辑成员':'添加成员';form='student';
       body=`<div class="form-row">${inputField('姓名','name',v.name,'姓名','text',true)}${inputField('年级 <span class="optional">可选</span>','grade',v.grade,'如：研二')}</div>`+metaField(v.tags)+labelChips('recentStudentLabels')+`<details class="optional-details" data-modal-details ${v.detailsOpen?'open':''}><summary>bio（可选）</summary><div class="form-field"><textarea id="field-bio" name="bio" data-modal-field="bio" data-focus="modal-bio" rows="3" placeholder="当前研究主题">${esc(v.bio)}</textarea></div></details>`;
-      footer=`${v.id?`<button class="danger modal-delete" data-action="delete-student" data-id="${attr(v.id)}" type="button">删除成员</button>`:''}<button data-action="close-modal" type="button">取消</button><button class="primary" type="submit">${v.id?'保存':'添加成员'}</button>`;
-    } else if(modal.type==='delete-student') {
-      title='删除成员';body=`<p class="delete-confirmation">删除“${esc(context('student',v.id)?.name||'成员')}”？个人任务和提醒将移出当前列表，归档记录保留。</p>`;footer=`<button data-action="close-modal" type="button">取消</button><button class="danger" data-action="confirm-delete-student" data-id="${attr(v.id)}" type="button">删除成员</button>`;
+      footer=`${archiveButton('student',v.id,'modal-delete')}<button data-action="close-modal" type="button">取消</button><button class="primary" type="submit">${v.id?'保存':'添加成员'}</button>`;
+    } else if(modal.type==='archive-record') {
+      title='归档'+recordLabel(v.type);
+      const hint=v.type==='student'?'成员将从列表和项目成员中移出，个人任务会隐藏，个人提醒会暂停。其他成员仍可跟进项目任务。':'项目及其任务将从项目列表和成员甘特图中移出，项目提醒会暂停。成员仍保留在列表里。';
+      const self=v.type==='student'&&db.settings.currentStudentId===v.id?'这位成员是当前用户，归档后会取消当前用户设置。':'';
+      body=`<p class="delete-confirmation">确认归档“${esc(context(v.type,v.id)?.name)}”？</p><p class="delete-confirmation">${hint}${self}可在左侧「归档」中恢复。</p>`;
+      footer=`<button data-action="close-modal" type="button">取消</button><button class="primary" data-action="confirm-archive" data-id="${attr(v.id)}" data-scope-type="${v.type}" type="button">${title}</button>`;
     } else if(modal.type==='new-task') {
       title='添加任务';form='new-task';body=`<div class="selected-date-range">${icon('clock')}${esc(context('student',v.scopeId)?.name)} · ${shortDate(v.start)}${v.start!==v.due?` — ${shortDate(v.due)}`:''}</div>`+inputField('任务','title',v.title,'写下要做什么，Enter 添加','text',true);footer='<button data-action="close-modal" type="button">取消</button><button class="primary" type="submit">添加任务</button>';
     } else if(modal.type==='project') {
-      title=v.id?'编辑项目':'新建项目';form='project';body=inputField('项目名称','name',v.name,'要一起推进什么','text',true)+`<div class="form-field"><label>成员 <span class="optional">可随时调整</span></label><div class="member-options">${db.students.length?db.students.map(s=>`<label class="member-option"><input type="checkbox" name="member" value="${attr(s.id)}" data-modal-member ${v.studentIds.includes(s.id)?'checked':''}>${esc(s.name)}<small>${esc(s.grade)}</small></label>`).join(''):'<span class="quiet-note">先添加成员，之后可在这里选成员。</span>'}</div></div>`;footer='<button data-action="close-modal" type="button">取消</button><button class="primary" type="submit">保存项目</button>';
+      title=v.id?'编辑项目':'新建项目';form='project';body=inputField('项目名称','name',v.name,'要一起推进什么','text',true)+`<div class="form-field"><label>成员 <span class="optional">可随时调整</span></label><div class="member-options">${db.students.length?db.students.map(s=>`<label class="member-option"><input type="checkbox" name="member" value="${attr(s.id)}" data-modal-member ${v.studentIds.includes(s.id)?'checked':''}><span>${esc(s.name)}</span>${s.grade?`<small>${esc(s.grade)}</small>`:''}</label>`).join(''):'<span class="quiet-note">先添加成员，之后可在这里选成员。</span>'}</div></div>`;footer=`${archiveButton('project',v.id,'modal-delete')}<button data-action="close-modal" type="button">取消</button><button class="primary" type="submit">保存项目</button>`;
     } else if(modal.type==='task') {
       title='任务';form='task';body=inputField('任务名称','title',v.title,'任务名称','text',true)+`<details class="optional-details" data-modal-details ${v.detailsOpen?'open':''}><summary>日期与标签（可选）</summary><div class="form-row">${inputField('开始日期 <span class="optional">可选</span>','start',v.start,'','date')}${inputField('截止日期 <span class="optional">可选</span>','due',v.due,'','date')}</div>`+inputField('标签 <span class="optional">可选</span>','tags',v.tags,'如：受阻，等反馈')+'</details>';footer=`<button class="danger modal-delete" data-action="delete-task" data-id="${attr(v.id)}" type="button">删除任务</button><button data-action="close-modal" type="button">取消</button><button class="primary" type="submit">保存</button>`;
     } else if(modal.type==='alarms') {
@@ -349,8 +499,21 @@
       const relevant=modal.filter?alarmsForStudent(modal.filter):db.alarms;
       const alarms=relevant.filter(a=>modal.occurrences?modal.occurrences.some(x=>x.alarm.id===a.id):!modal.projectFilter||(a.scopeType==='project'&&a.projectId===modal.projectFilter)).sort((a,b)=>(Number(!!b.enabled)-Number(!!a.enabled))||(new Date(a.when)-new Date(b.when)));
       body=`<form class="alarm-add" data-form="alarm"><div class="alarm-add-top"><select name="scope" data-modal-field="scope" data-focus="alarm-scope" aria-label="提醒对象"><option value="global" ${v.scope==='global'?'selected':''}>全局提醒</option>${db.students.length?`<optgroup label="成员">${db.students.map(s=>`<option value="student:${attr(s.id)}" ${v.scope===`student:${s.id}`?'selected':''}>${esc(s.name)}</option>`).join('')}</optgroup>`:''}${db.projects.length?`<optgroup label="项目">${db.projects.map(p=>`<option value="project:${attr(p.id)}" ${v.scope===`project:${p.id}`?'selected':''}>项目 · ${esc(p.name)}</option>`).join('')}</optgroup>`:''}</select><input name="title" data-modal-field="title" data-focus="alarm-title" placeholder="提醒内容" value="${attr(v.title)}" required aria-label="提醒内容"></div>${v.scope==='global'?labelChips('recentGlobalAlarmLabels'):''}<div class="alarm-selected-time"><strong>${esc(shortDate(v.when.slice(0,10)))} ${esc(v.when.slice(11))}</strong><div class="time-presets">${['09:00','14:00','17:00','20:00'].map(time=>`<button type="button" class="${v.when.slice(11)===time?'selected':''}" data-action="alarm-clock" data-time="${time}">${time}</button>`).join('')}</div></div><div class="alarm-add-time"><input type="datetime-local" name="when" data-modal-field="when" data-focus="alarm-when" value="${attr(v.when)}" required aria-label="提醒时间"><select name="repeat" data-modal-field="repeat" data-focus="alarm-repeat" aria-label="重复规则">${[['once','仅一次'],['daily','每天'],['weekly','每周'],['monthly','每月'],['interval','每隔几天']].map(([r,l])=>`<option value="${r}" ${v.repeat===r?'selected':''}>${l}</option>`).join('')}</select><button type="submit" class="primary">${v.id?'保存':'添加'}</button></div>${v.repeat==='interval'?`<div class="form-field" style="margin:10px 0 0"><label>间隔天数</label><input type="number" min="1" max="365" name="intervalDays" data-modal-field="intervalDays" value="${attr(v.intervalDays)}" required></div>`:''}${v.repeat==='monthly'?`<p class="monthly-anchor">每月 ${v.monthDay||Number(v.when.slice(8,10))} 日</p>`:''}${v.id?alarmMasterSwitch(db.alarms.find(a=>a.id===v.id)):""}<div class="quick-presets"><button type="button" data-action="alarm-preset" data-preset="10min">10 分钟后</button><button type="button" data-action="alarm-preset" data-preset="tomorrow">明天 9:00</button><button type="button" data-action="alarm-preset" data-preset="week">一周后 9:00</button>${v.id?skipAlarmButton(db.alarms.find(a=>a.id===v.id))+'<button type="button" data-action="alarm-reset">取消编辑</button>':''}</div></form><div class="alarm-list-heading"><h3>${modal.occurrenceDate?`${shortDate(modal.occurrenceDate)} 的提醒`:modal.projectFilter?'项目提醒':modal.filter?'相关提醒':'全部提醒'}</h3>${modal.filter||modal.projectFilter?'<button class="text-button small" data-action="alarms">查看全部</button>':''}</div>${alarms.length?alarms.map(a=>`<div class="alarm-item${a.enabled?'':' off'}${window.ReminderDisplay.isTodayAlarm(a)?' reminder-today':''}"><div class="alarm-main"><strong>${esc(a.title)} <span class="tag${a.scopeType==='global'?' blue':''}">${esc(alarmScopeLabel(a))}</span></strong><small>${humanTime(modal.occurrences?.find(x=>x.alarm.id===a.id)?.when||a.when,true)} · ${{once:'单次',daily:'每天',weekly:'每周',monthly:`每月${a.monthDay||new Date(a.when).getDate()}日`,interval:`每 ${a.intervalDays||1} 天`}[a.repeat]||'单次'}${a.enabled?'':' · 已暂停 / 已提醒'}</small></div><div class="alarm-actions">${a.enabled?skipAlarmButton(a):`<button type="button" class="alarm-skip" data-action="toggle-alarm" data-id="${attr(a.id)}">启用整个提醒</button>`}<button class="icon-button" data-action="edit-alarm" data-id="${attr(a.id)}" title="修改提醒">${icon('edit')}</button><button class="icon-button" data-action="delete-alarm" data-id="${attr(a.id)}" title="删除提醒">${icon('trash')}</button></div></div>`).join(''):'<p class="quiet-note">暂无提醒</p>'}`;
+    } else if(modal.type==='materials'){
+      title='历史资料';
+      const entries=new Map();
+      for(const m of db.messages||[]){
+        const record=context(m.scopeType,m.scopeId);if(!record)continue;
+        const key=scopeKey(m.scopeType,m.scopeId);
+        if(!entries.has(key))entries.set(key,{type:m.scopeType,record,count:0,stamp:''});
+        const entry=entries.get(key);entry.count++;
+        if(!entry.stamp||new Date(m.createdAt)>new Date(entry.stamp))entry.stamp=m.createdAt;
+      }
+      body=`<div class="archive-list">${[...entries.values()].sort((a,b)=>new Date(b.stamp)-new Date(a.stamp)).map(({type,record,count})=>
+        `<button type="button" class="archive-card" data-action="view-materials" data-scope-type="${type}" data-id="${attr(record.id)}">
+          <span class="archive-card-body"><strong>${esc(record.name)}</strong> <span class="grade">${recordLabel(type)} · ${count} 条</span></span>${icon('arrow')}</button>`).join('')}</div>`;
     } else if(modal.type==='settings') {
-      title='设置';form='settings';body=`<section class="settings-section"><div class="form-field"><label for="field-currentStudentId">当前用户</label><select id="field-currentStudentId" name="currentStudentId" data-modal-field="currentStudentId" data-focus="modal-currentStudentId"><option value="">请选择本人</option>${db.students.map(s=>`<option value="${attr(s.id)}" ${v.currentStudentId===s.id?'selected':''}>${esc(s.name)}</option>`).join('')}</select><p class="field-hint">GPT 会把“我”的任务和提醒安排给这个成员。</p></div></section><section class="settings-section"><h3>GPT 自动摘要</h3><div class="settings-status"><span class="status-dot" style="background:${db.settings.aiConfigured?'#79a58d':'#b7bfcb'}"></span>${db.settings.aiConfigured?'已配置 · 发送归档后自动整理':'尚未连接 · 仍可正常保存记录和文件'}</div><button type="button" class="small" data-action="detect-settings">${icon('refresh')}导入本机现有 GPT 配置</button><details ${db.settings.aiConfigured?'':'open'}><summary>手动设置接口</summary>${inputField('API 地址','baseUrl',v.baseUrl,'https://api.openai.com/v1')}${inputField('模型','model',v.model,'使用接口中可用的模型名称')}${inputField('API Key <span class="optional">留空保留已有密钥</span>','key',v.key,'输入密钥','password')}</details><p class="field-hint">生成摘要会将当前归档文字及可读取的附件内容发送到所配置的 GPT 接口。</p></section><section class="settings-section" id="assistant-settings"></section><section class="settings-section" id="mobile-settings"></section><section class="settings-section" id="wechat-settings"></section><section class="settings-section"><h3>资料备份</h3><div class="settings-buttons"><button type="button" data-action="export-backup">${icon('download')}导出通用备份</button><button type="button" data-action="import-backup">${icon('upload')}恢复备份</button></div><p class="data-path">${esc(db.settings.dataRoot||'数据保存在应用旁的 Data 文件夹')}<br>包括成员、任务、归档及附件、微信设置与关联；微信聊天原始资料请单独导出，不包含 API 密钥。</p></section><section class="settings-section"><h3>Windows 提醒</h3><p class="quiet-note">${esc(db.status.notificationStatus||'通过 Windows 通知栏静默提醒。')}</p><p class="field-hint">关闭窗口后保留托盘运行；从托盘退出应用后暂停提醒。</p></section>`;footer='<button data-action="close-modal" type="button">关闭</button><button type="submit" class="primary">保存设置</button>';
+      title='设置';form='settings';body=`<section class="settings-section"><div class="form-field"><label for="field-currentStudentId">当前用户</label><select id="field-currentStudentId" name="currentStudentId" data-modal-field="currentStudentId" data-focus="modal-currentStudentId"><option value="">请选择本人</option>${db.students.map(s=>`<option value="${attr(s.id)}" ${v.currentStudentId===s.id?'selected':''}>${esc(s.name)}</option>`).join('')}</select><p class="field-hint">GPT 会把“我”的任务和提醒安排给这个成员。</p></div></section><section class="settings-section"><h3>GPT 接口</h3><div class="settings-status"><span class="status-dot" style="background:${db.settings.aiConfigured?'#79a58d':'#b7bfcb'}"></span>${db.settings.aiConfigured?'已配置':'尚未连接 · 仍可管理成员、任务与提醒'}</div><button type="button" class="small" data-action="detect-settings">${icon('refresh')}导入本机现有 GPT 配置</button><details ${db.settings.aiConfigured?'':'open'}><summary>手动设置接口</summary>${inputField('API 地址','baseUrl',v.baseUrl,'https://api.openai.com/v1')}${inputField('模型','model',v.model,'使用接口中可用的模型名称')}${inputField('API Key <span class="optional">留空保留已有密钥</span>','key',v.key,'输入密钥','password')}</details><p class="field-hint">使用 GPT 时，所选资料和相关附件内容会发送到已配置的接口。</p></section><section class="settings-section" id="assistant-settings"></section><section class="settings-section" id="mobile-settings"></section><section class="settings-section" id="wechat-settings"></section><section class="settings-section"><h3>本地资料</h3><div class="settings-buttons">${db.messages?.length?'<button type="button" class="small" data-action="materials-list">查看历史资料</button>':''}<button type="button" data-action="export-backup">${icon('download')}导出通用备份</button><button type="button" data-action="import-backup">${icon('upload')}恢复备份</button></div><p class="data-path">${esc(db.settings.dataRoot||'数据保存在应用旁的 Data 文件夹')}<br>包括成员、项目、任务、提醒、历史资料及附件、微信设置与关联；微信聊天原始资料请单独导出，不包含 API 密钥。</p></section><section class="settings-section"><h3>Windows 提醒</h3><p class="quiet-note">${esc(db.status.notificationStatus||'通过 Windows 通知栏静默提醒。')}</p><p class="field-hint">关闭窗口后保留托盘运行；从托盘退出应用后暂停提醒。</p></section>`;footer='<button data-action="close-modal" type="button">关闭</button><button type="submit" class="primary">保存设置</button>';
     }
     $('#modal-root').innerHTML=`<div class="modal-backdrop" data-action="modal-backdrop"><section class="modal${['alarms','settings'].includes(modal.type)?' wide':''}" role="dialog" aria-modal="true" aria-label="${attr(title)}">${form?`<form data-form="${form}" style="display:flex;flex-direction:column;min-height:0;max-height:90vh">`:''}<header class="modal-header"><h2>${esc(title)}</h2><button type="button" class="icon-button" data-action="close-modal" title="关闭">${icon('close')}</button></header><div class="modal-body">${body}</div>${footer?`<footer class="modal-footer">${footer}</footer>`:''}${form?'</form>':''}</section></div>`;
     if(modal.type==='settings'){window.AssistantChat.mountSettings($('#assistant-settings'));window.MobileSettings?.mount($('#mobile-settings'));window.WeChatModule?.mountSettings($('#wechat-settings'));}
@@ -371,7 +534,6 @@
     const taskForm=el.closest('form[data-form="task-add"]');
     if(taskForm&&el.name==='title')taskDrafts.set(scopeKey(taskForm.dataset.scopeType,taskForm.dataset.scopeId),el.value);
     if(el.dataset.input==='search'){const next=el.value;if(inlineEdit)saveInlineEdit().then(ok=>{if(ok){search=next;preserveUI(renderMain);}});else{search=next;preserveUI(renderMain);}}
-    else if(el.dataset.input==='chat'){draft().text=el.value;el.style.height='auto';el.style.height=`${Math.min(el.scrollHeight,180)}px`;const send=$('[data-action="send-chat"]');if(send)send.disabled=uploading||busy.has('chat-send')||(!el.value.trim()&&!draft().files.length);}
   });
   document.addEventListener('focusout',e=>{
     if(!e.target.hasAttribute?.('data-inline-value')||repainting||!inlineEdit)return;
@@ -381,7 +543,6 @@
   document.addEventListener('toggle',e=>{if(modal&&e.target.hasAttribute?.('data-modal-details'))modal.values.detailsOpen=e.target.open;},true);
   document.addEventListener('change',e=>{
     syncModalInput(e.target);
-    if(e.target.id==='chat-files')addFiles(e.target.files);
     if(modal?.type==='alarms'&&['repeat','scope'].includes(e.target.dataset.modalField)){
       if(e.target.dataset.modalField==='scope') {const [type,id]=modal.values.scope.split(':');modal.values.title=id?`跟进${context(type,id)?.name||(type==='project'?'项目':'成员')}的进度`:'查看成员进度';}
       renderModal();
@@ -469,7 +630,7 @@
   function finishGesture(cancel=false) {
     const g=timelineGesture;if(!g)return;
     timelineGesture=null;suppressTimelineClickUntil=cancel?Infinity:Date.now()+350;
-    try{g.timeline.releasePointerCapture(g.pointerId);}catch{}
+    try{g.scroller.releasePointerCapture(g.pointerId);}catch{}
     g.selection?.remove();g.bar?.classList.remove('dragging');document.body.classList.remove('timeline-dragging');
     if(cancel){render();return;}
     if(g.kind==='create') {
@@ -488,9 +649,10 @@
     suppressTimelineClickUntil=0;
     const startDay=pointerDay(timeline,e.clientX),task=bar?db.tasks.find(t=>t.id===bar.dataset.taskId):null;
     if(bar&&!task)return;
-    timelineGesture={timeline,bar,pointerId:e.pointerId,clientX:e.clientX,startDay,endDay:startDay,moved:false,kind:bar?(e.target.dataset.resize||'move'):'create',task:task?{...task}:null};
+    const scroller=timeline.closest('.gantt-scroll');
+    timelineGesture={timeline,scroller,bar,pointerId:e.pointerId,clientX:e.clientX,lastX:e.clientX,startDay,endDay:startDay,moved:false,kind:bar?(e.target.dataset.resize||'move'):'create',task:task?{...task}:null};
     if(inlineEdit)saveInlineEdit();
-    timeline.setPointerCapture(e.pointerId);
+    scroller.setPointerCapture(e.pointerId);
     e.preventDefault();
   });
   document.addEventListener('pointermove',e=>{
@@ -500,7 +662,12 @@
     const board=$('.gantt-scroll'),rect=board.getBoundingClientRect();
     if(e.clientX>rect.right-18)board.scrollLeft+=12;
     else if(e.clientX<rect.left+18)board.scrollLeft=Math.max(0,board.scrollLeft-12);
-    g.endDay=pointerDay(g.timeline,e.clientX);
+    g.lastX=e.clientX;
+    drawGesture(g,e.clientX);
+    e.preventDefault();
+  });
+  function drawGesture(g,x) {
+    g.endDay=pointerDay(g.timeline,x);
     let offset,span;
     if(g.kind==='create') {
       offset=Math.min(g.startDay,g.endDay);span=Math.abs(g.endDay-g.startDay)+1;
@@ -511,11 +678,12 @@
       if(g.kind==='move'){nextStart=addDays(start,delta);nextDue=addDays(due,delta);g.next={start:task.start?nextStart:null,due:task.due?nextDue:null};}
       else if(g.kind==='start'){nextStart=addDays(g.timeline.dataset.rangeStart,g.endDay);if(nextStart>due)nextStart=due;g.next={start:nextStart,due};}
       else{nextDue=addDays(g.timeline.dataset.rangeStart,g.endDay);if(nextDue<start)nextDue=start;g.next={start,due:nextDue};}
-      offset=daysBetween(nextStart,g.timeline.dataset.rangeStart);span=daysBetween(nextDue,nextStart)+1;g.bar.classList.add('dragging');
+      const left=daysBetween(nextStart,g.timeline.dataset.rangeStart),right=daysBetween(nextDue,g.timeline.dataset.rangeStart);
+      offset=Math.max(0,left);span=Math.max(1,Math.min(right+1,Number(g.timeline.dataset.rangeDays))-offset);
+      g.bar.classList.add('dragging');
     }
     const node=g.selection||g.bar;node.style.setProperty('--offset',offset);node.style.setProperty('--span',span);
-    e.preventDefault();
-  });
+  }
   document.addEventListener('pointerup',e=>{if(timelineGesture?.pointerId===e.pointerId)finishGesture();});
   document.addEventListener('pointercancel',e=>{if(timelineGesture?.pointerId===e.pointerId)finishGesture(true);});
   window.addEventListener('blur',()=>{if(timelineGesture)finishGesture(true);});
@@ -525,7 +693,7 @@
     if(e.detail!==0&&Date.now()<suppressTimelineClickUntil&&el.closest('.timeline')){e.preventDefault();return;}
     const a=el.dataset.action,id=el.dataset.id,st=el.dataset.scopeType,si=el.dataset.scopeId;
     if(a==='modal-backdrop'&&e.target!==el)return;
-    if(inlineEdit&&['view','new-student','edit-student','student-profile','student-tasks','archive','archive-task','drawer-tab','close-drawer','settings','alarms','student-alarm','project-alarm','reminder-day','edit-alarm','date-alarm','timeline-date','edit-task','new-project','edit-project','delete-student','select-project','open-student-project','archive-filter','reference-archive'].includes(a)){if(!await saveInlineEdit())return;}
+    if(inlineEdit&&['view','new-student','edit-student','student-profile','student-tasks','archive-record','drawer-tab','close-drawer','settings','alarms','student-alarm','project-alarm','reminder-day','edit-alarm','date-alarm','timeline-date','edit-task','new-project','edit-project','select-project','open-student-project','archive-filter'].includes(a)){if(!await saveInlineEdit())return;}
     if(a==='view'){const next=el.dataset.view;if(inlineEdit)saveInlineEdit().then(ok=>{if(ok)showView(next);});else showView(next);return;}
     if(a==='reorder-student')return;
     if(a==='append-meta'){beginInlineEdit(id,'tags',el.dataset.location,false,true);return;}
@@ -536,25 +704,26 @@
     if(a==='cancel-inline'){if(inlineEdit&&!inlineEdit.saving){inlineEdit=null;render();}return;}
     if(a==='inline-label'&&inlineEdit?.field==='tags'){inlineEdit.value=unique([...listTags(inlineEdit.value),el.dataset.label]).join('; ');render();$('[data-inline-value]')?.focus({preventScroll:true});return;}
     if(a==='wechat-source'){await window.WeChatModule?.openReference(id);return;}
-    if(a==='reference-archive'&&drawer){const reference={scopeType:drawer.type,scopeId:drawer.id,title:context(drawer.type,drawer.id)?.name||'归档'};perform('reference-archive',async()=>{if(!await saveInlineEdit())return;window.AssistantChat.reference(reference);drawer=null;dragDepth=0;renderDrawer();showView('assistant');});return;}
+    if(a==='materials-list'){modal={type:'materials',previous:modal};renderModal();return;}
+    if(a==='view-materials'){modal=null;renderModal();openMaterials(st,id);return;}
     if(a==='new-student'||a==='edit-student'){openStudent(id);return;}
     if(a==='new-project'||a==='edit-project'){openProject(id);return;}
     if(a==='select-project'){selectedProject=id;renderMain();return;}
     if(a==='open-student-project'){if(!context('project',id))return;selectedProject=id;showView('projects');return;}
     if(a==='archive-filter'){archiveFilter=el.dataset.filter;renderMain();return;}
-    if(a==='student-profile'){drawer={type:'student',id,tab:'profile',taskId:null};renderDrawer();return;}
-    if(a==='student-tasks'){drawer={type:'student',id,tab:'tasks',taskId:null};renderDrawer();return;}
-    if(a==='delete-student'){modal={type:'delete-student',values:{id}};renderModal();return;}
+    if(a==='student-profile'||a==='student-tasks'){openDetail('student',id,a==='student-profile'?'profile':'tasks');return;}
+    if(a==='archive-record'){
+      modal={type:'archive-record',values:{id,type:st},previous:modal};renderModal();return;
+    }
     if(a==='student-label'&&modal?.type==='student'){modal.values.tags=unique([...listTags(modal.values.tags),el.dataset.label]).join('; ');preserveUI(renderModal);return;}
     if(a==='alarm-label'&&modal?.type==='alarms'){modal.values.title=el.dataset.label;preserveUI(renderModal);return;}
-    if(a==='archive'){openArchive(st,si);return;}
-    if(a==='archive-task'){openArchive(st,si,id);return;}
-    if(a==='drawer-tab'){drawer.tab=el.dataset.tab;renderDrawer();const c=$('.chat-messages');if(c)c.scrollTop=c.scrollHeight;return;}
-    if(a==='close-drawer'){const close=()=>{drawer=null;dragDepth=0;renderDrawer();};if(inlineEdit)saveInlineEdit().then(ok=>{if(ok)close();});else close();return;}
-    if(a==='close-modal'||a==='modal-backdrop'){modal=null;renderModal();return;}
+    if(a==='drawer-tab'){drawer.tab=el.dataset.tab;renderDrawer();return;}
+    if(a==='close-drawer'){const close=()=>{drawer=null;renderDrawer();};if(inlineEdit)saveInlineEdit().then(ok=>{if(ok)close();});else close();return;}
+    if(a==='close-modal'||a==='modal-backdrop'){modal=modal?.previous||null;renderModal();return;}
     if(a==='edit-task'){openTask(id);return;}
     if(a==='inline-task'){inlineAdd=scopeKey(st,si);preserveUI(renderMain);document.querySelector(`[data-focus="${CSS.escape(`task-add-${inlineAdd}`)}"]`)?.focus();return;}
-    if(a==='today'){const b=$('.gantt-scroll');if(b)b.scrollTo({left:Math.max(0,(timelineRange().today-2)*dayWidth),behavior:'smooth'});return;}
+    if(a==='today'){extendBoard($('.gantt-scroll'),0);return;}
+    if(a==='week-step'){moveBoard($('.gantt-scroll'),Number(el.dataset.step));return;}
     if(a==='date-alarm'){openAlarms(null,el.dataset.date);return;}
     if(a==='timeline-date'){openAlarms(el.dataset.studentId,el.dataset.date);return;}
     if(a==='student-alarm'){openAlarms(id);return;}
@@ -562,10 +731,6 @@
     if(a==='reminder-day'){openReminderDay(el.dataset.studentId,el.dataset.date);return;}
     if(a==='alarms'){openAlarms();return;}
     if(a==='settings'){openSettings();return;}
-    if(a==='clear-task-context'){drawer.taskId=null;preserveUI(renderDrawer);return;}
-    if(a==='pick-files'){$('#chat-files').click();return;}
-    if(a==='remove-file'){draft().files.splice(Number(el.dataset.index),1);preserveUI(renderDrawer);return;}
-    if(a==='send-chat'){sendChat();return;}
     if(a==='edit-alarm'){editAlarm(id);return;}
     if(a==='alarm-reset'){modal.values=defaultAlarm(modal.filter,modal.projectFilter);renderModal();return;}
     if(a==='alarm-clock'){modal.values.when=`${modal.values.when.slice(0,10)}T${el.dataset.time}`;preserveUI(renderModal);return;}
@@ -576,11 +741,20 @@
       if(a==='toggle-task'){await rpc('task.toggle',{id});}
       else if(a==='delete-task'){await rpc('task.delete',{id});if(modal?.type==='task'&&modal.values.id===id){modal=null;renderModal();}undoToast(id);}
       else if(a==='restore-task'){await rpc('task.restore',{id});el.closest('.toast')?.remove();toast('任务已恢复');}
-      else if(a==='delete-message'){await rpc('chat.delete',{id});undoToast(id,'message');}
-      else if(a==='restore-message'){await rpc('chat.restore',{id});el.closest('.toast')?.remove();toast('对话已恢复');}
-      else if(a==='confirm-delete-student'){await rpc('student.delete',{id});drafts.delete(scopeKey('student',id));taskDrafts.delete(scopeKey('student',id));modal=null;if(drawer?.id===id)drawer.tab='archive';render();toast('成员已删除，历史归档保留');}
-      else if(a==='retry-summary'&&drawer){await rpc('summary.retry',{scopeType:drawer.type,scopeId:drawer.id});}
-      else if(a==='add-suggestion'&&drawer){const m=db.messages.find(m=>m.id===el.dataset.messageId),s=m?.suggestions?.[Number(el.dataset.index)];if(s){await rpc('task.add',{title:s.title,scopeType:drawer.type,scopeId:drawer.id});toast('已加入任务');}}
+      else if(a==='confirm-archive'){
+        await rpc(`${st}.archive`,{id});
+        if(drawer?.type===st&&drawer.id===id)drawer=null;
+        if(inlineAdd===scopeKey(st,id))inlineAdd=null;
+        modal=null;archiveFilter='all';render();undoToast(id,st);
+      }
+      else if(a==='restore-record'){
+        await rpc(`${st}.restore`,{id});
+        document.querySelectorAll('.undo-toast button').forEach(button=>{
+          if(button.dataset.id===id&&button.dataset.scopeType===st)button.closest('.toast')?.remove();
+        });
+        if(st==='project')selectedProject=id;
+        toast(recordLabel(st)+'已恢复');
+      }
       else if(a==='open-file'){await rpc('file.open',{id});}
       else if(a==='toggle-alarm'){await rpc('alarm.toggle',{id});if(modal?.type==='alarms'&&modal.values.id===id){modal.values.enabled=!!db.alarms.find(x=>x.id===id)?.enabled;renderModal();}}
       else if(a==='cancel-alarm'){const alarm=db.alarms.find(x=>x.id===id);if(!alarm?.enabled||alarm.when!==el.dataset.when){toast('提醒已有更新，请查看后重试');return;}await rpc('alarm.enabled',{id,enabled:false});if(modal?.type==='alarms'&&modal.values.id===id){modal.values.enabled=false;renderModal();}toast('本次提醒已取消');}
@@ -591,29 +765,6 @@
       else if(a==='import-backup'){const r=await rpc('backup.import');if(isSnapshot(r))toast('备份已恢复');}
     });
   });
-  async function addFiles(fileList) {
-    if(!drawer||isArchived(drawer.type,drawer.id)||uploading)return;
-    const target=draft(),files=Array.from(fileList||[]);if(!files.length)return;
-    if(files.some(f=>f.size>20*1024*1024)){toast('单个文件不能超过 20 MB。',true);return;}
-    if([...target.files,...files].reduce((n,f)=>n+f.size,0)>40*1024*1024){toast('每条记录的附件总大小不能超过 40 MB。',true);return;}
-    uploading=true;preserveUI(renderDrawer);
-    try {
-      const loaded=await Promise.all(files.map(f=>new Promise((resolve,reject)=>{const reader=new FileReader();reader.onerror=()=>reject(new Error(`无法读取 ${f.name}`));reader.onload=()=>resolve({name:f.name,mime:f.type||'application/octet-stream',size:f.size,dataBase64:String(reader.result).split(',')[1]});reader.readAsDataURL(f);})));target.files.push(...loaded);
-    } catch(e){toast(e.message,true);} finally{uploading=false;preserveUI(renderDrawer);}
-  }
-  async function sendChat() {
-    if(!drawer||isArchived(drawer.type,drawer.id)||uploading||busy.has('chat-send'))return;
-    const current={...drawer},d=draft(),text=d.text.trim(),files=d.files.map(({name,mime,dataBase64})=>({name,mime,dataBase64}));
-    if(!text&&!files.length)return;
-    await perform('chat-send',async()=>{
-      preserveUI(renderDrawer);
-      const task=db.tasks.find(t=>t.id===current.taskId);
-      try {
-        await rpc('chat.send',{scopeType:current.type,scopeId:current.id,text,files,...(task&&!task.done?{completeTaskId:task.id}:{})});
-        d.text='';d.files=[];if(drawer?.id===current.id&&drawer?.type===current.type)drawer.taskId=null;
-      } finally {busy.delete('chat-send');preserveUI(renderDrawer);const c=$('.chat-messages');if(c)c.scrollTop=c.scrollHeight;$('#chat-input')?.focus();}
-    });
-  }
   document.addEventListener('keydown',e=>{
     if((e.key==='Enter'||e.key==='Escape')&&(composing||compositionFrame||e.isComposing||e.keyCode===229))return;
     if(e.target.matches?.('.student-drag-handle')&&['ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();const id=e.target.dataset.id,ids=db.students.filter(studentMatches).map(s=>s.id),index=ids.indexOf(id),after=e.key==='ArrowDown',target=ids[index+(after?1:-1)];if(target)reorderStudents(id,target,after,ids);return;}
@@ -621,20 +772,11 @@
       if(e.key==='Escape'){e.preventDefault();if(!inlineEdit.saving){inlineEdit=null;render();}return;}
       if(e.key==='Enter'&&!e.isComposing&&e.keyCode!==229&&!(inlineEdit.multiline&&e.shiftKey)){e.preventDefault();saveInlineEdit();return;}
     }
-    if(e.key==='Escape'){if(studentGesture){e.preventDefault();finishStudentGesture(true);}else if(timelineGesture){e.preventDefault();finishGesture(true);}else if(inlineEdit&&!inlineEdit.saving){inlineEdit=null;render();}else if(modal){modal=null;renderModal();}else if(drawer){drawer=null;dragDepth=0;renderDrawer();}return;}
-    if(e.target.id==='chat-input'&&e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){e.preventDefault();sendChat();}
+    if(e.key==='Escape'){if(studentGesture){e.preventDefault();finishStudentGesture(true);}else if(timelineGesture){e.preventDefault();finishGesture(true);}else if(inlineEdit&&!inlineEdit.saving){inlineEdit=null;render();}else if(modal){modal=modal.previous||null;renderModal();}else if(drawer){drawer=null;renderDrawer();}return;}
   });
-  document.addEventListener('paste',e=>{
-    if(!drawer||drawer.tab!=='archive'||modal||!e.target.closest('.drawer'))return;
-    const files=Array.from(e.clipboardData?.items||[]).filter(i=>i.kind==='file').map(i=>i.getAsFile()).filter(Boolean);if(files.length){e.preventDefault();addFiles(files);}
-  });
-  document.addEventListener('dragenter',e=>{if(!Array.from(e.dataTransfer?.types||[]).includes('Files'))return;e.preventDefault();if(drawer&&drawer.tab==='archive'&&!modal){dragDepth++;if(dragDepth===1)preserveUI(renderDrawer);}});
-  document.addEventListener('dragover',e=>{if(Array.from(e.dataTransfer?.types||[]).includes('Files'))e.preventDefault();});
-  document.addEventListener('dragleave',e=>{if(dragDepth>0){dragDepth--;if(!dragDepth)preserveUI(renderDrawer);}});
-  document.addEventListener('drop',e=>{e.preventDefault();dragDepth=0;if(drawer&&drawer.tab==='archive'&&!modal)addFiles(e.dataTransfer?.files);else renderDrawer();});
   window.addEventListener('error',()=>toast('界面遇到问题，请关闭窗口后重新打开。',true));
-  window.AssistantChat?.configure({rpc,openArchive:(type,id)=>type==='wechat'?window.WeChatModule?.openReference(id):openArchive(type,id),openReminder:editAlarm,openTask,currentUser:()=>context('student',db.settings.currentStudentId),isConfigured:()=>!!db.settings.aiConfigured});
+  window.AssistantChat?.configure({rpc,openArchive:(type,id)=>type==='wechat'?window.WeChatModule?.openReference(id):openMaterials(type,id),openReminder:editAlarm,openTask,currentUser:()=>context('student',db.settings.currentStudentId),isConfigured:()=>!!db.settings.aiConfigured});
   window.MobileSettings?.configure({rpc,toast});
-  window.WeChatModule?.configure({rpc,toast,getContext:()=>({students:db.students,projects:db.projects}),openSettings,openArchive,show:()=>{drawer=null;dragDepth=0;renderDrawer();showView('wechat');},reference:r=>{window.AssistantChat.reference(r);drawer=null;dragDepth=0;renderDrawer();showView('assistant');}});
+  window.WeChatModule?.configure({rpc,toast,getContext:()=>({students:db.students,projects:db.projects,archivedStudents:db.archivedStudents,archivedProjects:db.archivedProjects}),openSettings,openArchive:openMaterials,show:()=>{drawer=null;renderDrawer();showView('wechat');},reference:r=>{window.AssistantChat.reference(r);drawer=null;renderDrawer();showView('assistant');}});
   rpc('app.get').catch(e=>{$('#main').innerHTML=empty('archive','暂时无法打开资料',e.message);});
 })();

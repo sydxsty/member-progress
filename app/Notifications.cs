@@ -74,7 +74,7 @@ internal sealed class Notifications : IDisposable
                 new XElement("visual", new XElement("binding", new XAttribute("template", "ToastGeneric"),
                     new XElement("text", "成员进度"),
                     new XElement("text", title.Length > 500 ? title[..500] : title),
-                    new XElement("text", scopeType switch { "student" => "点击打开该成员的归档", "project" => "点击打开该项目的归档", _ => "点击打开成员进度" }))),
+                    new XElement("text", scopeType switch { "student" => "点击查看成员任务", "project" => "点击查看项目任务", _ => "点击打开成员进度" }))),
                 new XElement("audio", new XAttribute("silent", "true")));
             if (!string.IsNullOrEmpty(reminderId) && reminderId != "native-check")
             {

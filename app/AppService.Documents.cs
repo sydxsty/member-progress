@@ -93,9 +93,7 @@ public sealed partial class AppService
                 string type = S(reference, "scopeType"), id = S(reference, "scopeId");
                 if (type == "wechat") continue;
                 if (type is not ("student" or "project")) throw new InvalidOperationException("引用类型无效。");
-                var scope = Rows(type == "student" ? "students" : "projects").FirstOrDefault(x => S(x, "id") == id)
-                    ?? (type == "student" ? Rows("archivedStudents").FirstOrDefault(x => S(x, "id") == id) : null)
-                    ?? throw new InvalidOperationException("引用的归档已不存在。");
+                var scope = ArchiveScope(type, id);
                 captured.Add((new JsonObject { ["scopeType"] = type, ["id"] = id, ["name"] = S(scope, "name"), ["bio"] = S(scope, "bio"), ["currentSummary"] = S(scope, "currentSummary") },
                     new JsonArray(Rows("tasks").Where(t => TaskInScope(t, type, id)).Select(t => t.DeepClone()).ToArray()),
                     new JsonArray(Rows("messages").Where(m => S(m, "scopeType") == type && S(m, "scopeId") == id).Select(m => m.DeepClone()).ToArray())));

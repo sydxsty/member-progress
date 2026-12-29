@@ -145,11 +145,11 @@ internal static class MonthlyChecks
             Check(badPathsRejected==4,"registered_backup_paths_reject_escape_runtime_and_credentials",passed);
             var history=Path.Combine(actual,"assistant","history.json");var settings=Path.Combine(actual,"assistant","settings.json");
             Directory.CreateDirectory(Path.GetDirectoryName(history)!);
-            File.WriteAllText(history,"{\"messages\":[\"原助手历史\"]}");File.WriteAllText(settings,"{\"autoUpdate\":false}");
+            File.WriteAllText(history,"{\"messages\":[{\"role\":\"user\",\"text\":\"原助手历史\"}]}");File.WriteAllText(settings,"{\"autoUpdate\":false}");
             var registeredBackup=Path.Combine(dataDir,"registered-backup.zip");
             await Do("backup.export",new { path=registeredBackup });
             using(var zip=ZipFile.OpenRead(registeredBackup))Check(zip.Entries.Any(x=>x.FullName=="assistant/history.json")&&zip.Entries.Any(x=>x.FullName=="assistant/settings.json")&&zip.Entries.All(x=>!x.FullName.Contains("runtime")&&!x.FullName.Contains("secret")),"backup_includes_only_registered_assistant_files",passed);
-            File.WriteAllText(history,"{\"messages\":[\"恢复失败应保留\"]}");File.WriteAllText(settings,"{\"autoUpdate\":true}");
+            File.WriteAllText(history,"{\"messages\":[{\"role\":\"user\",\"text\":\"恢复失败应保留\"}]}");File.WriteAllText(settings,"{\"autoUpdate\":true}");
             var beforeFailedRestore=app.Snapshot().ToJsonString();var failed=false;
             using(var blockedState=new FileStream(Path.Combine(actual,"state.tmp"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None))
             {
@@ -165,7 +165,7 @@ internal static class MonthlyChecks
                 {
                     using var from=entry.Open();using var to=older.CreateEntry(entry.FullName).Open();from.CopyTo(to);
                 }
-            File.WriteAllText(history,"{\"messages\":[\"旧备份应保留现有助手历史\"]}");
+            File.WriteAllText(history,"{\"messages\":[{\"role\":\"user\",\"text\":\"旧备份应保留现有助手历史\"}]}");
             await Do("backup.import",new { path=oldBackup });
             Check(File.ReadAllText(history).Contains("旧备份应保留现有助手历史"),"old_backup_without_registered_files_preserves_current_assistant_history",passed);
         }

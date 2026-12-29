@@ -37,9 +37,9 @@ public sealed partial class AppService
                 if(!seen.Add(type+":"+id))continue;
                 var scope=Rows(type=="student"?"students":"projects").FirstOrDefault(x=>S(x,"id")==id);
                 var archived=false;
-                if(scope==null&&type=="student")
+                if(scope==null)
                 {
-                    scope=Rows("archivedStudents").FirstOrDefault(x=>S(x,"id")==id);archived=scope!=null;
+                    scope=Rows(type=="student"?"archivedStudents":"archivedProjects").FirstOrDefault(x=>S(x,"id")==id);archived=scope!=null;
                 }
                 if(scope==null)throw new InvalidOperationException("引用的归档已不存在，请重新选择。");
                 referenced.Add(AssistantArchive(type,scope,true,archived));

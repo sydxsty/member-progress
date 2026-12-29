@@ -38,7 +38,8 @@ public sealed partial class AppService : IDisposable
     {
         ["schemaVersion"] = 1,
         ["students"] = new JsonArray(), ["projects"] = new JsonArray(), ["tasks"] = new JsonArray(),
-        ["archivedStudents"] = new JsonArray(), ["deletedTasks"] = new JsonArray(),
+        ["archivedStudents"] = new JsonArray(), ["archivedProjects"] = new JsonArray(),
+        ["archivedTasks"] = new JsonArray(), ["archivedAlarms"] = new JsonArray(), ["deletedTasks"] = new JsonArray(),
         ["messages"] = new JsonArray(), ["deletedMessages"] = new JsonArray(), ["alarms"] = new JsonArray(),
         ["preferences"] = new JsonObject { ["recentStudentLabels"]=new JsonArray(), ["recentGlobalAlarmLabels"]=new JsonArray() },
         ["settings"] = new JsonObject { ["baseUrl"]="https://api.openai.com/v1", ["model"]="", ["apiMode"]="responses" },
@@ -81,7 +82,7 @@ public sealed partial class AppService : IDisposable
         if(s["mobileMutationReceipts"] is JsonNode mobileReceipts &&
             (mobileReceipts is not JsonArray mobileItems || mobileItems.Any(x=>x is not JsonObject r||S(r,"requestId").Length==0||S(r,"fingerprint").Length!=64)))
             throw new InvalidDataException("手机修改的保存记录格式无效。");
-        foreach (var key in new[]{"archivedStudents","deletedTasks","deletedMessages"})
+        foreach (var key in new[]{"archivedStudents","archivedProjects","archivedTasks","archivedAlarms","deletedTasks","deletedMessages"})
         {
             s[key] ??= new JsonArray();
             if (s[key] is not JsonArray a || a.Any(x=>x is not JsonObject)) throw new InvalidDataException("备份包含无效的历史列表。");
@@ -123,6 +124,15 @@ public sealed partial class AppService : IDisposable
         lock(gate)
         {
             var view = (JsonObject)state.DeepClone();
+            view.Remove("archivedTasks");
+            view.Remove("archivedAlarms");
+            foreach (var key in new[]{"tasks", "projects", "archivedProjects", "archivedStudents"})
+                foreach (var row in view[key]!.AsArray().OfType<JsonObject>())
+                {
+                    row.Remove("archiveIndex");
+                    row.Remove("archivedAssignments");
+                    row.Remove("wasCurrentUser");
+                }
             view.Remove("deletedTasks");
             view.Remove("deletedMessages");
             view.Remove("assistantReminderReceipts");
@@ -141,7 +151,7 @@ public sealed partial class AppService : IDisposable
     public Task<JsonNode?> HandleAsync(string action, JsonObject payload)
     {
         JsonNode? result;
-        string? scheduleType=null, scheduleId=null, deletedStudentId=null, manuallyEditedSummaryId=null;
+        string? scheduleType=null, scheduleId=null, manuallyEditedSummaryId=null;
         (string Type,string Id)? changedArchiveScope=null;
         bool changed=true, alreadyPersisted=false;
         lock(gate)
@@ -160,7 +170,10 @@ public sealed partial class AppService : IDisposable
                         PatchStudent(payload);
                         if(S(payload,"field")=="currentSummary")manuallyEditedSummaryId=Required(payload,"id");
                         break;
-                    case "student.delete": deletedStudentId=Required(payload,"id"); DeleteStudent(deletedStudentId); break;
+                    case "student.delete": case "student.archive": case "project.delete": case "project.archive":
+                        changedArchiveScope = ArchiveRecord(action, Required(payload, "id")); break;
+                    case "student.restore": case "project.restore":
+                        RestoreRecord(action, Required(payload, "id")); break;
                     case "project.save": SaveProject(payload); break;
                     case "task.add": AddTask(payload); break;
                     case "task.update": UpdateTask(payload); break;
@@ -207,7 +220,6 @@ public sealed partial class AppService : IDisposable
                     default: throw new InvalidOperationException("不支持的操作。");
                 }
                 if(!alreadyPersisted)Save();
-                if(deletedStudentId!=null)CancelSummaryScope("student",deletedStudentId);
                 if(manuallyEditedSummaryId!=null)CancelSummaryScope("student",manuallyEditedSummaryId);
                 if(changedArchiveScope is {} archiveScope)CancelSummaryScope(archiveScope.Type,archiveScope.Id);
                 result=Snapshot();
@@ -272,28 +284,6 @@ public sealed partial class AppService : IDisposable
             }
         }
     }
-    void DeleteStudent(string id)
-    {
-        var student=Find("students",id);
-        if(S((JsonObject)state["settings"]!,"currentStudentId")==id)((JsonObject)state["settings"]!).Remove("currentStudentId");
-        Arr("students").Remove(student);
-        student["deletedAt"]=Now();student["summaryStatus"]="idle";student["summaryError"]="";
-        Arr("archivedStudents").Add(student);
-        foreach(var project in Rows("projects"))RemoveMember(project,id);
-        foreach(var task in Rows("tasks").ToList())
-        {
-            if(!(task["studentIds"] as JsonArray ?? new()).Any(x=>x?.GetValue<string>()==id))continue;
-            RemoveMember(task,id);
-            if(!HasActiveTaskScope(task))DeleteTask(task);
-        }
-        foreach(var task in Rows("deletedTasks"))RemoveMember(task,id);
-        foreach(var alarm in Rows("alarms").Where(x=>S(x,"scopeType")=="student"&&S(x,"studentId")==id).ToList())Arr("alarms").Remove(alarm);
-    }
-    static void RemoveMember(JsonObject row,string id)
-    {
-        if(row["studentIds"] is JsonArray members)
-            foreach(var member in members.Where(x=>x?.GetValue<string>()==id).ToList())members.Remove(member);
-    }
     void SaveProject(JsonObject p)
     {
         var id=S(p,"id"); var s=id.Length>0?Find("projects",id):new JsonObject { ["id"]=NewId(),["currentSummary"]="",["summaryStatus"]="idle",["summaryError"]="" };
@@ -321,7 +311,9 @@ public sealed partial class AppService : IDisposable
         ValidateTaskDates(task);
     }
     static bool TaskInScope(JsonObject task,string type,string id) => type=="project"?S(task,"projectId")==id:(task["studentIds"] as JsonArray ?? new()).Any(x=>x?.GetValue<string>()==id);
-    bool HasActiveTaskScope(JsonObject task) => Rows("projects").Any(x=>S(x,"id")==S(task,"projectId")) || Rows("students").Any(x=>TaskInScope(task,"student",S(x,"id")));
+    bool HasActiveTaskScope(JsonObject task) => S(task,"projectId").Length > 0
+        ? ScopeExists("project", S(task,"projectId"))
+        : Rows("students").Any(x=>TaskInScope(task,"student",S(x,"id")));
     void DeleteTask(JsonObject task)
     {
         Arr("tasks").Remove(task);task["deletedAt"]=Now();Arr("deletedTasks").Add(task);
@@ -329,7 +321,7 @@ public sealed partial class AppService : IDisposable
     void RestoreTask(string id)
     {
         var task=Find("deletedTasks",id);
-        if(!HasActiveTaskScope(task))throw new InvalidOperationException("任务关联的成员已删除，无法撤销。");
+        if(!HasActiveTaskScope(task))throw new InvalidOperationException("请先恢复任务所属的成员或项目。");
         ValidateMembers(task["studentIds"] as JsonArray ?? new());
         Arr("deletedTasks").Remove(task);task.Remove("deletedAt");Arr("tasks").Add(task);
     }

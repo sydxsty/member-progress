@@ -97,8 +97,13 @@ public sealed partial class WeChatService : IDisposable
     {
         var conv=S(item,"conversationId");if(store.Conversation(conv)==null)throw new InvalidOperationException("请选择已有微信会话。");
         var b=new JsonObject{["conversationId"]=conv};var business=businessSnapshot();string member=S(item,"memberId"),project=S(item,"projectId");
-        if(member.Length>0&&!(business["students"] as JsonArray??new()).Any(x=>S(x,"id")==member))throw new InvalidOperationException("关联成员不存在。");
-        if(project.Length>0&&!(business["projects"] as JsonArray??new()).Any(x=>S(x,"id")==project))throw new InvalidOperationException("关联项目不存在。");
+        // Existing bindings stay dormant while archived. Do not lose them on an unrelated settings save.
+        bool Available(string active, string archived, string id, string field) =>
+            (business[active] as JsonArray ?? new()).Any(x => S(x, "id") == id) ||
+            ((business[archived] as JsonArray ?? new()).Any(x => S(x, "id") == id) &&
+             (config["bindings"] as JsonArray ?? new()).Any(x => S(x, "conversationId") == conv && S(x, field) == id));
+        if(member.Length>0&&!Available("students","archivedStudents",member,"memberId"))throw new InvalidOperationException("关联成员不存在。");
+        if(project.Length>0&&!Available("projects","archivedProjects",project,"projectId"))throw new InvalidOperationException("关联项目不存在。");
         b["memberId"]=member;b["projectId"]=project;return b;
     }
     void Changed(){try{StateChanged?.Invoke();}catch{}}

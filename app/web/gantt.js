@@ -6,6 +6,51 @@
   const ordinal = s => { const d=parse(s); return Date.UTC(d.getFullYear(),d.getMonth(),d.getDate())/86400000; };
   const cache = new WeakMap();
 
+  const shift = (date,days) => {const d=parse(date);d.setDate(d.getDate()+days);return key(d);};
+
+  // Use calendar dates, including both endpoints. Jan 31 ends on the last day of February.
+  function initialRange(anchor=key(new Date())) {
+    const now=parse(anchor),start=shift(anchor,-15);
+    const monthEnd=new Date(now.getFullYear(),now.getMonth()+2,0);
+    const end=key(new Date(now.getFullYear(),now.getMonth()+1,Math.min(now.getDate(),monthEnd.getDate())));
+    return {anchor,start,end,days:ordinal(end)-ordinal(start)+1,today:15};
+  }
+  function extendWeek(range,direction) {
+    const left=direction<0;
+    return {...range,start:left?shift(range.start,-7):range.start,end:left?range.end:shift(range.end,7),
+      days:range.days+7,today:range.today+(left?7:0)};
+  }
+
+  // A logical date survives a prepend. Programmatic restores, zooming and vertical-only
+  // scrolling must not count as a new trip to the edge.
+  const positions=new WeakMap();
+  function position(scroller,left) {
+    scroller.scrollLeft=left;
+    positions.set(scroller,{x:scroller.scrollLeft,width:scroller.clientWidth});
+  }
+  function edgeReached(scroller) {
+    const prev=positions.get(scroller),x=scroller.scrollLeft,width=scroller.clientWidth;
+    positions.set(scroller,{x,width});
+    if(!prev||prev.width!==width||prev.x===x||scroller.scrollWidth<=width+1)return 0;
+    if(x<prev.x&&x<=1)return -1;
+    if(x>prev.x&&x+width>=scroller.scrollWidth-1)return 1;
+    return 0;
+  }
+  function todayPosition(scroller,range,width) {
+    const prior=Math.floor(scroller.clientWidth/(3*width));
+    return Math.max(0,(range.today-prior)*width);
+  }
+  function columns(range) {
+    const d=parse(range.start);
+    return Array.from({length:range.days},(_,index)=>{
+      const date=key(d),weekday=d.getDay();
+      const classes=[date===range.anchor?'today':'',weekday===0||weekday===6?'weekend':'',
+        weekday===1?'week-start':'',d.getDate()===1?'month-start':''].filter(Boolean).join(' ');
+      const cell={date,day:d.getDate(),weekday,month:d.getMonth()+1,year:d.getFullYear(),classes,index};
+      d.setDate(d.getDate()+1);
+      return cell;
+    });
+  }
   function packTasks(tasks, range) {
     const first=ordinal(range.start),last=first+range.days-1;
     const entries=tasks.map(task=>{
@@ -14,7 +59,7 @@
       if(end<start)[start,end]=[end,start];
       if(end<first||start>last)return null;
       const offset=Math.max(first,start)-first,span=Math.min(last,end)-Math.max(first,start)+1;
-      return {task,offset,span};
+      return {task,offset,span,clippedStart:start<first,clippedEnd:end>last};
     }).filter(Boolean).sort((a,b)=>a.offset-b.offset||b.span-a.span||String(a.task.id).localeCompare(String(b.task.id)));
     const lanes=[],ends=[];
     for(const entry of entries){
@@ -76,5 +121,5 @@
     for(const day of days.values())day.alarms.sort((a,b)=>new Date(a.when)-new Date(b.when)||String(a.alarm.id).localeCompare(String(b.alarm.id)));
     return [...days.values()].sort((a,b)=>a.offset-b.offset);
   }
-  globalThis.GanttLayout=Object.freeze({packTasks,reminderDays});
+  globalThis.GanttLayout=Object.freeze({initialRange,extendWeek,position,edgeReached,todayPosition,columns,packTasks,reminderDays});
 })();

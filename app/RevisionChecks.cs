@@ -89,7 +89,7 @@ internal static class RevisionChecks
             await Do("chat.send",new { scopeType="student",scopeId="legacy-student",text="历史进展必须保留",files=new[]{new { name="归档.txt",mime="text/plain",dataBase64=Convert.ToBase64String(Encoding.UTF8.GetBytes("历史附件必须保留")) }} });
             var message=Rows(app.Snapshot(),"messages")[0]!;attachmentId=Id(message["attachments"]!.AsArray()[0]);historyCount=Rows(app.Snapshot(),"messages").Count;
             await Do("task.delete",new { id=sharedTask });
-            var aiInput=(string)typeof(AppService).GetMethod("BuildInput",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(app,new object[]{"project",project})!;
+            var aiInput=app.BuildAssistantContext(Payload(new { includeRecent=true,includeReminders=false }))["tasks"]!.ToJsonString();
             Check(Rows(app.Snapshot(),"tasks").All(x=>Id(x)!=sharedTask)&&!aiInput.Contains("共享任务",StringComparison.Ordinal)&&Rows(app.Snapshot(),"messages").Count==historyCount,"task_delete_excludes_active_view_and_ai_input_keeps_history",passed);
             await Do("task.restore",new { id=sharedTask });
             var restored=Rows(app.Snapshot(),"tasks").First(x=>Id(x)==sharedTask)!;
